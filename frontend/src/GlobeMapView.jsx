@@ -2045,7 +2045,7 @@ export default function GlobeMapView({
             </div>
             <span className="atlas-attrib">
               {loadingDetail && mode === "3d" ? "Refining streets… · " : ""}
-              © OpenStreetMap · © CARTO
+              Tiles © Esri
             </span>
           </div>
 

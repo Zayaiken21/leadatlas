@@ -1,10 +1,9 @@
 // Shared keyless Web Mercator tile utilities & LRU image cache for crisp street-level
 // cartography inside both the 2D Vintage Atlas and 3D Antique Brass Globe.
-// Uses CARTO Voyager public raster tiles (CORS enabled, HTTPS, zero API keys required).
+// Uses Esri World Topo Map public raster tiles (global street coverage, CORS enabled, zero API keys).
 
 import * as THREE from "three";
 
-const SUBDOMAINS = ["a", "b", "c", "d"];
 const MAX_CACHE = 220;
 
 export function lonToTileX(lon, z) {
@@ -38,8 +37,8 @@ export function mercatorYNorm(lat) {
 export function tileUrl(z, x, y) {
   const n = Math.pow(2, z);
   const wx = ((x % n) + n) % n;
-  const sub = SUBDOMAINS[Math.abs(wx + y) % SUBDOMAINS.length];
-  return `https://${sub}.basemaps.cartocdn.com/rastertiles/voyager/${z}/${wx}/${y}.png`;
+  // ArcGIS REST tile order is /{z}/{y}/{x}
+  return `https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/${z}/${y}/${wx}`;
 }
 
 // LRU tile image cache (deduplicates concurrent requests)
@@ -53,7 +52,6 @@ export function getCachedTile(z, x, y) {
   const key = `${z}/${wx}/${y}`;
   const hit = tileCache.get(key);
   if (hit) {
-    // Refresh recency
     tileCache.delete(key);
     tileCache.set(key, hit);
     return hit;
@@ -63,7 +61,7 @@ export function getCachedTile(z, x, y) {
 
 export function loadTileImage(z, x, y) {
   const n = Math.pow(2, z);
-  if (y < 0 || y >= n || z < 0 || z > 18) return Promise.resolve(null);
+  if (y < 0 || y >= n || z < 0 || z > 17) return Promise.resolve(null);
   const wx = ((x % n) + n) % n;
   const key = `${z}/${wx}/${y}`;
 
@@ -97,7 +95,7 @@ export function loadTileImage(z, x, y) {
   return promise;
 }
 
-export const VINTAGE_FILTER = "sepia(0.42) contrast(1.06) brightness(0.92) saturate(0.84)";
+export const VINTAGE_FILTER = "sepia(0.46) contrast(1.06) brightness(0.92) saturate(0.88)";
 export const CRISP_FILTER = "none";
 
 // Choose ideal Web Mercator zoom for a 3D globe tile patch given camera altitude above surface
