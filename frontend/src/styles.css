@@ -1,0 +1,37 @@
+:root {
+  color-scheme: dark;
+  --bg: #0b1020;
+  --panel: rgba(255, 255, 255, 0.04);
+  --border: rgba(255, 255, 255, 0.1);
+  --text: #e6edf7;
+  --muted: #8b97ad;
+  --accent: #22d3ee;
+  --accent-strong: #2563eb;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); }
+.app { max-width: 1200px; margin: 0 auto; padding: 24px; }
+header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; }
+h1 { margin: 0; font-size: 1.6rem; color: var(--accent); }
+h2 { font-size: 1.1rem; margin-top: 0; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 24px; }
+.card, .panel {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+  backdrop-filter: blur(8px); padding: 16px;
+}
+.card { display: flex; flex-direction: column; }
+.value { font-size: 1.6rem; font-weight: 600; }
+.label { color: var(--muted); font-size: 0.85rem; }
+.panel { margin-bottom: 24px; overflow-x: auto; }
+.job-form { display: flex; flex-wrap: wrap; gap: 8px; }
+input, select, button { font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: #111a2e; color: var(--text); }
+button, .button { background: var(--accent-strong); border: none; color: white; cursor: pointer; text-decoration: none; padding: 8px 14px; border-radius: 8px; }
+button.link { background: none; color: var(--accent); padding: 0; border: none; }
+table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); }
+th { color: var(--muted); font-weight: 500; }
+.status { color: var(--accent); }
+.error { color: #f87171; }
+.empty { color: var(--muted); }
