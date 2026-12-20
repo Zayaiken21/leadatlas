@@ -1,4 +1,4 @@
-"""OpenStreetMap discovery through the public Overpass API (ODbL, attribution required)."""
+﻿"""OpenStreetMap discovery through the public Overpass API (ODbL, attribution required)."""
 from __future__ import annotations
 
 import httpx
@@ -60,11 +60,26 @@ def parse_elements(payload: dict, category: str) -> list[RawBusiness]:
     return records
 
 
-def _post_ipv4(url, data, headers, timeout):
-    # Force IPv4: Render has no IPv6 route, so Overpass's IPv6 address fails.
+FALLBACK_ENDPOINTS = (
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+)
+
+
+def _endpoints() -> list[str]:
+    """Configured server first, then fallbacks, without duplicates."""
+    return list(dict.fromkeys([settings.overpass_url, *FALLBACK_ENDPOINTS]))
+
+
+def _post_ipv4(url: str, data: dict, headers: dict, timeout: float) -> httpx.Response:
+    # Some hosts (including Render) have no IPv6 route, and the Overpass
+    # server's IPv6 address then fails with "Network is unreachable".
+    # Binding the local address to 0.0.0.0 forces IPv4 connections.
     transport = httpx.HTTPTransport(local_address="0.0.0.0")
     with httpx.Client(transport=transport, timeout=timeout, headers=headers) as client:
         return client.post(url, data=data)
+
 
 class OverpassAdapter(SourceAdapter):
     name = "openstreetmap_overpass"
@@ -89,21 +104,30 @@ class OverpassAdapter(SourceAdapter):
 
     def search(self, query: DiscoveryQuery) -> list[RawBusiness]:
         self.validate(query)
-        try:
-            response = _post_ipv4(
-                settings.overpass_url,
-                data={"data": self.build_query(query)},
-                headers={"User-Agent": settings.user_agent},
-                timeout=settings.http_timeout_seconds + 60,
-            )
-        except httpx.HTTPError as exc:
-            raise SourceError(f"Overpass request failed: {exc}", retryable=True) from exc
-        if response.status_code == 429 or response.status_code >= 500:
-            raise SourceError(f"Overpass unavailable (HTTP {response.status_code})", retryable=True)
-        if response.status_code >= 400:
-            raise SourceError(f"Overpass rejected the query (HTTP {response.status_code})")
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise SourceError("Overpass returned invalid JSON", retryable=True) from exc
-        return parse_elements(payload, query.category)
+        data = {"data": self.build_query(query)}
+        headers = {"User-Agent": settings.user_agent}
+        timeout = settings.http_timeout_seconds + 60
+        failures: list[str] = []
+
+        for url in _endpoints():
+            host = url.split("/")[2]
+            try:
+                response = _post_ipv4(url, data=data, headers=headers, timeout=timeout)
+            except httpx.HTTPError as exc:
+                failures.append(f"{host}: connection failed ({exc.__class__.__name__})")
+                continue
+            if response.status_code == 429 or response.status_code >= 500:
+                failures.append(f"{host}: HTTP {response.status_code}")
+                continue
+            if response.status_code >= 400:
+                # The query itself was rejected; another server would reject it too.
+                raise SourceError(f"Overpass rejected the query (HTTP {response.status_code})")
+            try:
+                payload = response.json()
+            except ValueError:
+                snippet = " ".join((response.text or "")[:120].split())
+                failures.append(f"{host}: not JSON ({snippet or 'empty response'})")
+                continue
+            return parse_elements(payload, query.category)
+
+        raise SourceError("All Overpass servers failed: " + "; ".join(failures), retryable=True)
