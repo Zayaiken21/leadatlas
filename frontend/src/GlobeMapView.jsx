@@ -2,7 +2,15 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
-import { createEarthTextures, latToY, lonToX, TEX_H, TEX_W } from "./worldMapData.js";
+import {
+  createBaseEarthTextures,
+  getBestColorCanvas,
+  latToY,
+  loadHdEarthColorCanvas,
+  lonToX,
+  TEX_H,
+  TEX_W,
+} from "./worldMapData.js";
 
 const GLOBE_RADIUS = 1.65;
 const BASE_GLOBAL_DISTANCE = 5.0;
@@ -223,8 +231,9 @@ function VintageMap2D({
     const canvas = canvasRef.current;
     if (!canvas) return undefined;
     const ctx = canvas.getContext("2d");
-    const { colorCanvas } = createEarthTextures();
+    let atlasImg = getBestColorCanvas();
     let raf = 0;
+    let active = true;
 
     const drawPinBadge = (x, y, label, fill, active, isCluster) => {
       const r = isCluster ? 14 : active ? 15 : 12;
@@ -296,7 +305,7 @@ function VintageMap2D({
       ctx.fillRect(0, 0, w, h);
 
       ctx.drawImage(
-        colorCanvas,
+        atlasImg,
         w / 2 - v.cx * v.zoom,
         h / 2 - v.cy * v.zoom,
         TEX_W * v.zoom,
@@ -384,6 +393,14 @@ function VintageMap2D({
       fitToPins(pinnedBusinesses);
     }
     draw();
+
+    // Seamlessly upgrade 2D atlas to sharper 50m coastlines + US state borders once ready
+    loadHdEarthColorCanvas().then((hd) => {
+      if (active && hd && hd !== atlasImg) {
+        atlasImg = hd;
+        draw();
+      }
+    });
 
     const ro = new ResizeObserver(() => {
       cancelAnimationFrame(raf);
@@ -496,6 +513,7 @@ function VintageMap2D({
     canvas.addEventListener("wheel", onWheel, { passive: false });
 
     return () => {
+      active = false;
       cancelAnimationFrame(raf);
       ro.disconnect();
       canvas.removeEventListener("pointerdown", onDown);
@@ -691,15 +709,18 @@ export default function GlobeMapView({
     renderer.domElement.style.touchAction = "none";
     container.appendChild(renderer.domElement);
 
-    const pmrem = new THREE.PMREMGenerator(renderer);
-    const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    scene.environment = envTex;
-    pmrem.dispose();
+    let envTex = null;
+    if (!isSoftwareGl) {
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+      scene.environment = envTex;
+      pmrem.dispose();
+    }
 
-    const hemi = new THREE.HemisphereLight(0xfff4d9, 0x0c1e3e, 1.18);
+    const hemi = new THREE.HemisphereLight(0xfff4d9, 0x0c1e3e, isSoftwareGl ? 1.45 : 1.18);
     scene.add(hemi);
 
-    const keyLight = new THREE.DirectionalLight(0xfff2d1, 2.08);
+    const keyLight = new THREE.DirectionalLight(0xfff2d1, isSoftwareGl ? 2.25 : 2.08);
     keyLight.position.set(5.2, 4.0, 5.4);
     scene.add(keyLight);
 
@@ -707,10 +728,11 @@ export default function GlobeMapView({
     rimLight.position.set(-5.0, 2.0, -4.6);
     scene.add(rimLight);
 
-    const maxAniso = renderer.capabilities.getMaxAnisotropy?.() || 4;
-    const { colorCanvas, roughCanvas, bumpCanvas, cloudCanvas } = createEarthTextures();
+    const maxAniso = isSoftwareGl ? 1 : Math.min(renderer.capabilities.getMaxAnisotropy?.() || 4, 8);
+    const { roughCanvas, bumpCanvas, cloudCanvas } = createBaseEarthTextures();
+    const initialColor = getBestColorCanvas();
 
-    const colorTex = new THREE.CanvasTexture(colorCanvas);
+    let colorTex = new THREE.CanvasTexture(initialColor);
     colorTex.colorSpace = THREE.SRGBColorSpace;
     colorTex.anisotropy = maxAniso;
 
@@ -729,7 +751,7 @@ export default function GlobeMapView({
     const globeGroup = new THREE.Group();
     scene.add(globeGroup);
 
-    const earthGeo = new THREE.SphereGeometry(GLOBE_RADIUS, 96, 68);
+    const earthGeo = new THREE.SphereGeometry(GLOBE_RADIUS, 64, 44);
     const earthMat = new THREE.MeshPhysicalMaterial({
       map: colorTex,
       roughnessMap: roughTex,
@@ -742,7 +764,7 @@ export default function GlobeMapView({
     });
     globeGroup.add(new THREE.Mesh(earthGeo, earthMat));
 
-    const cloudGeo = new THREE.SphereGeometry(GLOBE_RADIUS * 1.01, 64, 48);
+    const cloudGeo = new THREE.SphereGeometry(GLOBE_RADIUS * 1.01, 44, 32);
     const cloudMat = new THREE.MeshStandardMaterial({
       map: cloudTex,
       transparent: true,
@@ -1267,8 +1289,24 @@ export default function GlobeMapView({
     if (!isSoftwareGl) renderer.compile(scene, camera);
     tick();
 
+    // Seamlessly swap in crisp 50m coastlines + US state borders once background chunk arrives
+    let upgradeTimer = window.setTimeout(() => {
+      loadHdEarthColorCanvas().then((hd) => {
+        if (disposed || !hd || hd === initialColor) return;
+        const hdTex = new THREE.CanvasTexture(hd);
+        hdTex.colorSpace = THREE.SRGBColorSpace;
+        hdTex.anisotropy = maxAniso;
+        const oldTex = colorTex;
+        colorTex = hdTex;
+        earthMat.map = hdTex;
+        earthMat.needsUpdate = true;
+        oldTex.dispose();
+      });
+    }, 60);
+
     return () => {
       disposed = true;
+      clearTimeout(upgradeTimer);
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       resizeObserver.disconnect();
@@ -1297,7 +1335,7 @@ export default function GlobeMapView({
       roughTex.dispose();
       bumpTex.dispose();
       cloudTex.dispose();
-      envTex.dispose();
+      envTex?.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);

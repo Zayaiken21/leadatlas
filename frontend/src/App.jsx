@@ -1,6 +1,16 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 
-const GlobeMapView = lazy(() => import("./GlobeMapView.jsx"));
+const loadGlobeMap = () => import("./GlobeMapView.jsx");
+const GlobeMapView = lazy(loadGlobeMap);
+
+let mapPrefetched = false;
+function prefetchGlobeMap() {
+  if (mapPrefetched) return;
+  mapPrefetched = true;
+  loadGlobeMap().catch(() => {
+    mapPrefetched = false;
+  });
+}
 
 const DEFAULT_API =
   import.meta.env.VITE_API_URL ||
@@ -114,6 +124,17 @@ export default function App() {
   useEffect(() => {
     refresh();
   }, [refresh]);
+
+  // Quietly preload the lazy map bundle during browser idle time so opening Map feels instant
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    if ("requestIdleCallback" in window) {
+      const id = window.requestIdleCallback(() => prefetchGlobeMap(), { timeout: 2200 });
+      return () => window.cancelIdleCallback(id);
+    }
+    const timer = window.setTimeout(() => prefetchGlobeMap(), 1200);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   async function runJob(event) {
     event.preventDefault();
@@ -308,6 +329,9 @@ export default function App() {
           <button
             type="button"
             className={`nav-link${view === "map" ? " active" : ""}`}
+            onMouseEnter={prefetchGlobeMap}
+            onFocus={prefetchGlobeMap}
+            onPointerDown={prefetchGlobeMap}
             onClick={() => setView("map")}
           >
             Map
@@ -324,8 +348,15 @@ export default function App() {
       {view === "map" ? (
         <Suspense
           fallback={
-            <div className="globe-loading">
-              <span>Loading 3D globe…</span>
+            <div className="atlas-skeleton" aria-label="Loading map">
+              <div className="atlas-skeleton-bar" />
+              <div className="atlas-skeleton-body">
+                <div className="atlas-skeleton-side" />
+                <div className="atlas-skeleton-stage">
+                  <div className="atlas-skeleton-orb" />
+                  <span>Loading globe…</span>
+                </div>
+              </div>
             </div>
           }
         >
@@ -439,7 +470,14 @@ export default function App() {
                     {verifyingBatch ? "Checking…" : `Verify websites (${Math.min(15, uncheckedWithSite)})`}
                   </button>
                 )}
-                <button type="button" className="secondary" onClick={() => setView("map")}>
+                <button
+                  type="button"
+                  className="secondary"
+                  onMouseEnter={prefetchGlobeMap}
+                  onFocus={prefetchGlobeMap}
+                  onPointerDown={prefetchGlobeMap}
+                  onClick={() => setView("map")}
+                >
                   Open map
                 </button>
               </div>
