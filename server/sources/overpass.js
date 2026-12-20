@@ -75,6 +75,101 @@ function roundMiles(meters) {
   return Math.round((meters / METERS_PER_MILE) * 10) / 10;
 }
 
+// Simplified NYC 5-borough polygons [lon, lat] ordered to resolve exact borough instantaneously.
+const NYC_BOROUGH_POLYGONS = [
+  {
+    name: "Staten Island",
+    poly: [
+      [-74.260, 40.495], [-74.245, 40.558], [-74.205, 40.605], [-74.165, 40.648],
+      [-74.070, 40.651], [-74.046, 40.625], [-74.052, 40.578], [-74.115, 40.525],
+      [-74.195, 40.492],
+    ],
+  },
+  {
+    name: "Manhattan",
+    poly: [
+      [-74.022, 40.698], [-74.018, 40.752], [-73.968, 40.818], [-73.930, 40.878],
+      [-73.908, 40.874], [-73.934, 40.800], [-73.940, 40.775], [-73.968, 40.742],
+      [-73.972, 40.710], [-74.012, 40.697],
+    ],
+  },
+  {
+    name: "Bronx",
+    poly: [
+      [-73.934, 40.800], [-73.930, 40.878], [-73.918, 40.919], [-73.810, 40.915],
+      [-73.760, 40.885], [-73.770, 40.815], [-73.815, 40.795], [-73.888, 40.788],
+      [-73.922, 40.795],
+    ],
+  },
+  {
+    name: "Brooklyn",
+    poly: [
+      [-74.046, 40.566], [-74.044, 40.648], [-73.998, 40.698], [-73.965, 40.739],
+      [-73.928, 40.728], [-73.912, 40.706], [-73.875, 40.694], [-73.854, 40.645],
+      [-73.875, 40.576], [-73.955, 40.562],
+    ],
+  },
+  {
+    name: "Queens",
+    poly: [
+      [-73.965, 40.739], [-73.930, 40.782], [-73.885, 40.792], [-73.785, 40.805],
+      [-73.700, 40.755], [-73.700, 40.648], [-73.738, 40.548], [-73.850, 40.556],
+      [-73.940, 40.550], [-73.860, 40.645], [-73.875, 40.694], [-73.912, 40.706],
+      [-73.928, 40.728],
+    ],
+  },
+];
+
+function pointInPolygon(lon, lat, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i][0];
+    const yi = poly[i][1];
+    const xj = poly[j][0];
+    const yj = poly[j][1];
+    const intersect =
+      yi > lat !== yj > lat && lon < ((xj - xi) * (lat - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+export function detectNycBorough(lat, lon) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  if (lat < 40.47 || lat > 40.93 || lon < -74.27 || lon > -73.68) return null;
+  for (const b of NYC_BOROUGH_POLYGONS) {
+    if (pointInPolygon(lon, lat, b.poly)) return b.name;
+  }
+  return null;
+}
+
+function resolveBusinessCity(tags, lat, lon, areaMeta) {
+  const explicitBorough = tags["addr:borough"];
+  if (explicitBorough) return explicitBorough;
+
+  const rawCity = String(
+    tags["addr:city"] || tags["addr:town"] || tags["addr:village"] || tags["addr:hamlet"] || ""
+  ).trim();
+  const isGenericNyc =
+    !rawCity || /^(new york|new york city|nyc|ny)$/i.test(rawCity);
+
+  const nycBorough = detectNycBorough(Number(lat), Number(lon));
+  if (nycBorough && isGenericNyc) {
+    return nycBorough;
+  }
+
+  return (
+    rawCity ||
+    tags["addr:suburb"] ||
+    tags["addr:city_district"] ||
+    tags["addr:neighbourhood"] ||
+    tags["is_in:city"] ||
+    areaMeta?.city ||
+    areaMeta?.name ||
+    ""
+  );
+}
+
 export function parseElements(payload, category, areaMeta = null) {
   const records = [];
   const hasCenter =
@@ -90,17 +185,7 @@ export function parseElements(payload, category, areaMeta = null) {
     const street = [tags["addr:housenumber"], tags["addr:street"]].filter(Boolean).join(" ");
     const address = [street, tags["addr:postcode"]].filter(Boolean).join(", ");
     const phones = extractOsmPhones(tags);
-    const city =
-      tags["addr:city"] ||
-      tags["addr:town"] ||
-      tags["addr:village"] ||
-      tags["addr:hamlet"] ||
-      tags["addr:borough"] ||
-      tags["addr:suburb"] ||
-      tags["is_in:city"] ||
-      areaMeta?.city ||
-      areaMeta?.name ||
-      "";
+    const city = resolveBusinessCity(tags, lat, lon, areaMeta);
     const region =
       tags["addr:state"] || tags["addr:province"] || areaMeta?.state || "";
     const country = tags["addr:country"] || areaMeta?.country || "";

@@ -1128,3 +1128,81 @@ tbody tr:hover {
     font-size: 0.8rem;
   }
 }
+
+/* Interactive category run selector tabs */
+.category-tabs {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 14px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.cat-tab {
+  min-height: 34px;
+  padding: 6px 12px;
+  font-family: var(--font-display);
+  font-size: 0.8rem;
+  font-weight: 600;
+  border-radius: 8px;
+  border: 1px solid rgba(96, 165, 250, 0.22);
+  background: rgba(8, 20, 50, 0.65);
+  color: var(--muted);
+  box-shadow: none;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 160ms var(--ease-settle), color 160ms var(--ease-settle), border-color 160ms var(--ease-settle);
+}
+
+.cat-tab:hover {
+  transform: none;
+  box-shadow: none;
+  color: var(--text);
+  border-color: rgba(147, 197, 253, 0.45);
+}
+
+.cat-tab.active {
+  background: linear-gradient(135deg, #2563eb 0%, #0284c7 100%);
+  color: #ffffff;
+  border-color: rgba(191, 219, 254, 0.45);
+  box-shadow: 0 6px 18px -8px rgba(56, 189, 248, 0.8);
+}
+
+/* Projected 3D pin floating callout (no backdrop-filter over WebGL) */
+.pin-float-label {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 9;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(5, 13, 34, 0.92);
+  border: 1px solid rgba(125, 211, 252, 0.55);
+  box-shadow: 0 8px 24px -10px rgba(37, 99, 235, 0.9);
+  transition: opacity 150ms ease;
+  white-space: nowrap;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pin-float-label strong {
+  font-family: var(--font-display);
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #ffffff;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pin-float-label span {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  color: #7dd3fc;
+}

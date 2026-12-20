@@ -73,6 +73,7 @@ export default function App() {
   const [lastJob, setLastJob] = useState(null);
 
   const [form, setForm] = useState({ category: "", area_name: "", limit: 50 });
+  const [activeCategory, setActiveCategory] = useState("all");
   const [searchFilter, setSearchFilter] = useState("");
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
 
@@ -135,6 +136,8 @@ export default function App() {
         body: JSON.stringify({ ...form, limit: Number(form.limit) }),
       });
       setLastJob(job);
+      setActiveCategory(form.category);
+      setSearchFilter("");
       setVisibleCount(PAGE_SIZE);
       const areaNote = job.search_area_label ? ` · ${job.search_area_label}` : "";
       setMessage(
@@ -168,9 +171,13 @@ export default function App() {
     setVerifyingBatch(true);
     setMessage("Checking websites and extracting public phone numbers…");
     try {
+      const targetIds = categoryBusinesses
+        .filter((b) => b.website && !b.website_checked_at)
+        .slice(0, 15)
+        .map((b) => b.id);
       const result = await api(apiBase, "/api/businesses/verify-batch", {
         method: "POST",
-        body: JSON.stringify({ limit: 15 }),
+        body: JSON.stringify(targetIds.length > 0 ? { ids: targetIds } : { limit: 15 }),
       });
       setMessage(`Checked ${result.checked} website${result.checked === 1 ? "" : "s"}.`);
       await refresh();
@@ -181,27 +188,44 @@ export default function App() {
     }
   }
 
+  const categoryCounts = useMemo(() => {
+    const counts = new Map();
+    for (const b of businesses) {
+      const cat = b.category || "uncategorized";
+      counts.set(cat, (counts.get(cat) || 0) + 1);
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  }, [businesses]);
+
+  const categoryBusinesses = useMemo(() => {
+    if (activeCategory === "all") return businesses;
+    return businesses.filter((b) => b.category === activeCategory);
+  }, [businesses, activeCategory]);
+
   const filteredBusinesses = useMemo(() => {
     const q = searchFilter.trim().toLowerCase();
-    if (!q) return businesses;
-    return businesses.filter((b) =>
+    if (!q) return categoryBusinesses;
+    return categoryBusinesses.filter((b) =>
       [b.name, b.city, b.address, b.category, ...(b.phones || []), b.phone || ""]
         .join(" ")
         .toLowerCase()
         .includes(q)
     );
-  }, [businesses, searchFilter]);
+  }, [categoryBusinesses, searchFilter]);
 
   const displayedBusinesses = useMemo(
     () => filteredBusinesses.slice(0, visibleCount),
     [filteredBusinesses, visibleCount]
   );
 
-  const exportUrl = `${(apiBase || "").replace(/\/+$/, "")}/api/export?format=csv`;
+  const exportUrl =
+    `${(apiBase || "").replace(/\/+$/, "")}/api/export?format=csv` +
+    (activeCategory !== "all" ? `&category=${encodeURIComponent(activeCategory)}` : "");
   const uncheckedWithSite = useMemo(
-    () => businesses.filter((b) => b.website && !b.website_checked_at).length,
-    [businesses]
+    () => categoryBusinesses.filter((b) => b.website && !b.website_checked_at).length,
+    [categoryBusinesses]
   );
+  const activeCategoryLabel = activeCategory === "all" ? "" : formatStatus(activeCategory);
 
   return (
     <div className="shell">
@@ -257,7 +281,11 @@ export default function App() {
             </div>
           }
         >
-          <GlobeMapView businesses={businesses} lastJob={lastJob} />
+          <GlobeMapView
+            businesses={categoryBusinesses}
+            lastJob={lastJob}
+            activeCategoryLabel={activeCategoryLabel}
+          />
         </Suspense>
       ) : (
         <main className="app">
@@ -366,10 +394,44 @@ export default function App() {
               </div>
             </div>
 
+            {categoryCounts.length > 0 && (
+              <div className="category-tabs" role="tablist" aria-label="Filter by category">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeCategory === "all"}
+                  className={`cat-tab${activeCategory === "all" ? " active" : ""}`}
+                  onClick={() => {
+                    setActiveCategory("all");
+                    setVisibleCount(PAGE_SIZE);
+                  }}
+                >
+                  All ({businesses.length})
+                </button>
+                {categoryCounts.map(([cat, count]) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    role="tab"
+                    aria-selected={activeCategory === cat}
+                    className={`cat-tab${activeCategory === cat ? " active" : ""}`}
+                    onClick={() => {
+                      setActiveCategory(cat);
+                      setVisibleCount(PAGE_SIZE);
+                    }}
+                  >
+                    {formatStatus(cat)} ({count})
+                  </button>
+                ))}
+              </div>
+            )}
+
             {filteredBusinesses.length === 0 ? (
               <p className="empty">
                 {businesses.length === 0
                   ? "No businesses yet. Run a discovery job above to fetch real records."
+                  : activeCategory !== "all" && categoryBusinesses.length === 0
+                  ? `No businesses found under ${formatStatus(activeCategory)} yet.`
                   : "No businesses match that filter."}
               </p>
             ) : (
