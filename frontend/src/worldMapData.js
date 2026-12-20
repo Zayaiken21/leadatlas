@@ -1,8 +1,8 @@
-// Museum-grade 1900s antique cartographic artwork rendered from real Natural Earth (countries-110m)
+// Museum-grade 1900s antique cartographic artwork rendered from real Natural Earth (countries-50m)
 // and US Census (states-10m) TopoJSON boundaries. Shared by both the 3D brass globe and 2D vintage map.
 
 import { feature, mesh } from "topojson-client";
-import worldAtlas from "world-atlas/countries-110m.json";
+import worldAtlas from "world-atlas/countries-50m.json";
 import usAtlas from "us-atlas/states-10m.json";
 
 export const TEX_W = 2048;
