@@ -1,6 +1,8 @@
 ﻿"""OpenStreetMap discovery through the public Overpass API (ODbL, attribution required)."""
 from __future__ import annotations
 
+import time
+
 import httpx
 
 from ..config import settings
@@ -60,6 +62,10 @@ def parse_elements(payload: dict, category: str) -> list[RawBusiness]:
     return records
 
 
+# Seconds to wait before retrying a server that is busy (429/502/503/504).
+RETRY_DELAYS: tuple[float, ...] = (3.0,)
+BUSY_STATUSES = frozenset({429, 502, 503, 504})
+
 FALLBACK_ENDPOINTS = (
     "https://overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
@@ -105,19 +111,28 @@ class OverpassAdapter(SourceAdapter):
     def search(self, query: DiscoveryQuery) -> list[RawBusiness]:
         self.validate(query)
         data = {"data": self.build_query(query)}
-        headers = {"User-Agent": settings.user_agent}
+        headers = {"User-Agent": settings.user_agent, "Accept": "application/json"}
         timeout = settings.http_timeout_seconds + 60
         failures: list[str] = []
 
         for url in _endpoints():
             host = url.split("/")[2]
-            try:
-                response = _post_ipv4(url, data=data, headers=headers, timeout=timeout)
-            except httpx.HTTPError as exc:
-                failures.append(f"{host}: connection failed ({exc.__class__.__name__})")
+            response = None
+            for attempt in range(len(RETRY_DELAYS) + 1):
+                try:
+                    response = _post_ipv4(url, data=data, headers=headers, timeout=timeout)
+                except httpx.HTTPError as exc:
+                    failures.append(f"{host}: connection failed ({exc.__class__.__name__})")
+                    response = None
+                    break
+                if response.status_code in BUSY_STATUSES and attempt < len(RETRY_DELAYS):
+                    time.sleep(RETRY_DELAYS[attempt])
+                    continue
+                break
+            if response is None:
                 continue
-            if response.status_code == 429 or response.status_code >= 500:
-                failures.append(f"{host}: HTTP {response.status_code}")
+            if response.status_code in BUSY_STATUSES or response.status_code >= 500:
+                failures.append(f"{host}: busy or failing (HTTP {response.status_code})")
                 continue
             if response.status_code >= 400:
                 # The query itself was rejected; another server would reject it too.
