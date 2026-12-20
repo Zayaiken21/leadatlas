@@ -95,6 +95,40 @@ function extractOverpassError(text) {
   return String(text || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 120) || "empty response";
 }
 
+const AREA_ALIASES = new Map([
+  ["nyc", "New York"],
+  ["ny city", "New York"],
+  ["new york city", "New York"],
+  ["la", "Los Angeles"],
+  ["l.a.", "Los Angeles"],
+  ["sf", "San Francisco"],
+  ["bay area", "San Francisco"],
+  ["dc", "Washington"],
+  ["d.c.", "Washington"],
+  ["washington dc", "Washington"],
+  ["washington d.c.", "Washington"],
+  ["philly", "Philadelphia"],
+  ["chi", "Chicago"],
+  ["atl", "Atlanta"],
+  ["vegas", "Las Vegas"],
+  ["nola", "New Orleans"],
+  ["uk", "United Kingdom"],
+  ["usa", "United States"],
+  ["us", "United States"],
+  ["uae", "United Arab Emirates"],
+  ["bk", "Brooklyn"],
+]);
+
+function normalizeAreaInput(raw) {
+  const trimmed = String(raw || "").trim();
+  const alias = AREA_ALIASES.get(trimmed.toLowerCase());
+  return alias || trimmed;
+}
+
+function escapeOverpassRegex(str) {
+  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function parseBbox(raw) {
   if (!Array.isArray(raw) || raw.length !== 4) return null;
   const nums = raw.map(Number);
@@ -103,15 +137,16 @@ function parseBbox(raw) {
 }
 
 async function resolveArea(areaName) {
+  const canonical = normalizeAreaInput(areaName);
   const headers = {
     "User-Agent": settings.userAgent,
     Accept: "application/json",
   };
-  const timeoutMs = 8000;
+  const timeoutMs = 6000;
 
-  // 1) Try Nominatim first — handles abbreviations like "nyc", "la", "sf", and case-insensitive names.
+  // 1) Try Nominatim first — best administrative bounding boxes.
   try {
-    const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(areaName)}&format=json&limit=1`;
+    const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(canonical)}&format=json&limit=1`;
     const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
     if (res.ok) {
       const data = await res.json();
@@ -119,10 +154,10 @@ async function resolveArea(areaName) {
       if (first) {
         const bbox = parseBbox(first.boundingbox);
         if (bbox) {
-          return { type: "bbox", south: bbox[0], north: bbox[1], west: bbox[2], east: bbox[3], name: first.name || areaName };
+          return { type: "bbox", south: bbox[0], north: bbox[1], west: bbox[2], east: bbox[3], name: first.name || canonical };
         }
         if (first.osm_type === "relation" && first.osm_id) {
-          return { type: "relation", id: Number(first.osm_id), name: first.name || areaName };
+          return { type: "relation", id: Number(first.osm_id), name: first.name || canonical };
         }
       }
     }
@@ -130,31 +165,48 @@ async function resolveArea(areaName) {
     // Fall through to Photon backup
   }
 
-  // 2) Try Photon geocoder backup.
+  // 2) Try Photon geocoder backup, restricted to places so we don't pick a random building.
   try {
-    const url = `https://photon.komoot.io/api/?q=${encodeURIComponent(areaName)}&limit=1`;
+    const url = `https://photon.komoot.io/api/?q=${encodeURIComponent(canonical)}&limit=5&osm_tag=place`;
     const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
     if (res.ok) {
       const data = await res.json();
-      const feat = data?.features?.[0];
-      const ext = feat?.properties?.extent; // [west, north, east, south]
-      if (Array.isArray(ext) && ext.length === 4 && ext.every((n) => Number.isFinite(Number(n)))) {
-        const [west, north, east, south] = ext.map(Number);
-        return { type: "bbox", south, north, west, east, name: feat?.properties?.city || feat?.properties?.name || areaName };
-      }
-      const coords = feat?.geometry?.coordinates;
-      if (Array.isArray(coords) && coords.length === 2) {
-        const [lon, lat] = coords.map(Number);
-        if (Number.isFinite(lat) && Number.isFinite(lon)) {
-          return { type: "around", lat, lon, radius: 12000, name: feat?.properties?.city || feat?.properties?.name || areaName };
+      const features = Array.isArray(data?.features) ? data.features : [];
+      const wanted = canonical.toLowerCase();
+      const best =
+        features.find((f) => String(f?.properties?.name || "").toLowerCase() === wanted && Array.isArray(f?.properties?.extent)) ||
+        features.find((f) => Array.isArray(f?.properties?.extent)) ||
+        null;
+      if (best) {
+        const [west, north, east, south] = best.properties.extent.map(Number);
+        if ([west, north, east, south].every(Number.isFinite)) {
+          return { type: "bbox", south, north, west, east, name: best.properties?.city || best.properties?.name || canonical };
         }
       }
     }
   } catch {
-    // Fall through to exact area name query
+    // Fall through to Open-Meteo geocoding
   }
 
-  return null;
+  // 3) Try Open-Meteo Geocoding (no API key, friendly on shared cloud IPs like Render).
+  try {
+    const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(canonical)}&count=1&format=json`;
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
+    if (res.ok) {
+      const data = await res.json();
+      const first = data?.results?.[0];
+      const lat = Number(first?.latitude);
+      const lon = Number(first?.longitude);
+      if (Number.isFinite(lat) && Number.isFinite(lon)) {
+        const radius = (first?.population || 0) >= 1_000_000 ? 18000 : 12000;
+        return { type: "around", lat, lon, radius, name: first?.name || canonical };
+      }
+    }
+  } catch {
+    // Fall through to case-insensitive Overpass area match
+  }
+
+  return { type: "area_name", name: canonical, original: String(areaName || "").trim() };
 }
 
 export class OverpassAdapter {
@@ -192,12 +244,18 @@ export class OverpassAdapter {
       return `[out:json][timeout:25];area(${areaId})->.searchArea;(${clauses});out center ${query.limit};`;
     }
 
+    const name = resolved?.name || normalizeAreaInput(query.area_name);
+    const escaped = escapeOverpassRegex(name);
+    const origEscaped = escapeOverpassRegex(resolved?.original || query.area_name);
     const clauses = tags
       .map(([key, value]) => `nwr["${key}"="${value}"](area.searchArea);`)
       .join("");
+    const areaMatchers =
+      `area["name"~"^${escaped}$",i]["boundary"="administrative"];` +
+      `area["short_name"~"^${origEscaped}$",i]["boundary"="administrative"];`;
     return (
       "[out:json][timeout:25];" +
-      `area["name"="${query.area_name}"]["boundary"="administrative"]->.searchArea;` +
+      `(${areaMatchers})->.searchArea;` +
       `(${clauses});out center ${query.limit};`
     );
   }
