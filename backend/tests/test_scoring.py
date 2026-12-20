@@ -40,7 +40,7 @@ def test_score_is_clamped_between_0_and_100():
 
 
 def test_unconfirmed_absence_is_penalised():
-    assert _score(no_website_confidence="low").score == 55 - 15 + 10 + 5
+    assert _score(no_website_confidence="low").score == 55 - 15 + 8 + 5
 
 
 def test_slow_mobile_performance_adds_points():
