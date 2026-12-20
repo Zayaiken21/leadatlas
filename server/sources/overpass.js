@@ -25,6 +25,31 @@ export const CATEGORY_TAGS = {
   photography: [["shop", "photo"]],
 };
 
+export const ALL_CATEGORIES_KEY = "all";
+
+const ALL_CATEGORY_TAGS = (() => {
+  const seen = new Set();
+  const out = [];
+  for (const pairs of Object.values(CATEGORY_TAGS)) {
+    for (const [k, v] of pairs) {
+      const id = `${k}=${v}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push([k, v]);
+    }
+  }
+  return out;
+})();
+
+function inferCategoryFromTags(tags = {}) {
+  for (const [cat, pairs] of Object.entries(CATEGORY_TAGS)) {
+    for (const [k, v] of pairs) {
+      if (tags[k] === v) return cat;
+    }
+  }
+  return "other";
+}
+
 export const ATTRIBUTION = "© OpenStreetMap contributors (ODbL 1.0), openstreetmap.org/copyright";
 
 export const EXPORTABLE = new Set([
@@ -165,7 +190,7 @@ function resolveBusinessCity(tags, lat, lon, areaMeta) {
     tags["addr:neighbourhood"] ||
     tags["is_in:city"] ||
     areaMeta?.city ||
-    areaMeta?.name ||
+    (!isBroadPlaceType(areaMeta?.placeType) ? areaMeta?.name : "") ||
     ""
   );
 }
@@ -194,10 +219,13 @@ export function parseElements(payload, category, areaMeta = null) {
         ? roundMiles(haversineM(areaMeta.centerLat, areaMeta.centerLon, Number(lat), Number(lon)))
         : null;
 
+    const resolvedCategory =
+      category === ALL_CATEGORIES_KEY ? inferCategoryFromTags(tags) : category;
+
     records.push({
       source_id: `${element.type || "node"}/${element.id}`,
       name,
-      category,
+      category: resolvedCategory,
       country,
       region,
       city,
@@ -293,14 +321,23 @@ function parseBbox(raw) {
   return nums; // [south, north, west, east]
 }
 
+function formatPlaceLabel(parts) {
+  const seen = new Set();
+  const out = [];
+  for (const part of parts) {
+    const cleaned = String(part || "").trim();
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+  }
+  return out.join(", ");
+}
+
 function buildBboxMeta(south, north, west, east, extra = {}) {
   const centerLat = (south + north) / 2;
   const centerLon = (west + east) / 2;
-  const heightM = haversineM(south, centerLon, north, centerLon);
-  const widthM = haversineM(centerLat, west, centerLat, east);
-  const heightMi = roundMiles(heightM);
-  const widthMi = roundMiles(widthM);
-  const radiusMi = roundMiles(Math.hypot(heightM, widthM) / 2);
   return {
     type: "bbox",
     south,
@@ -309,10 +346,23 @@ function buildBboxMeta(south, north, west, east, extra = {}) {
     east,
     centerLat,
     centerLon,
-    searchRadiusMiles: radiusMi,
-    searchAreaLabel: `${widthMi} × ${heightMi} mi (${radiusMi} mi radius)`,
+    searchRadiusMiles: null,
+    searchAreaLabel: extra.searchAreaLabel || extra.name || "",
     ...extra,
   };
+}
+
+const BROAD_PLACE_TYPES = new Set([
+  "country",
+  "state",
+  "province",
+  "region",
+  "territory",
+  "administrative",
+]);
+
+function isBroadPlaceType(placeType) {
+  return BROAD_PLACE_TYPES.has(String(placeType || "").toLowerCase());
 }
 
 async function resolveArea(areaName) {
@@ -323,7 +373,7 @@ async function resolveArea(areaName) {
   };
   const timeoutMs = 6000;
 
-  // 1) Try Nominatim first — best administrative bounding boxes + address details.
+  // 1) Try Nominatim first — best administrative relations (exact city, state, or country boundaries).
   try {
     const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(canonical)}&format=json&addressdetails=1&limit=1`;
     const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
@@ -332,31 +382,49 @@ async function resolveArea(areaName) {
       const first = Array.isArray(data) ? data[0] : null;
       if (first) {
         const addr = first.address || {};
-        const city = addr.city || addr.town || addr.village || addr.municipality || first.name || canonical;
-        const state = addr.state || addr.region || "";
-        const country = addr.country || "";
+        const placeType = String(first.addresstype || first.type || "").toLowerCase();
+        const broad = isBroadPlaceType(placeType);
+        const city = broad
+          ? ""
+          : addr.city || addr.town || addr.village || addr.municipality || addr.borough || first.name || canonical;
+        const state = placeType === "country" ? "" : addr.state || addr.region || (placeType === "state" ? first.name || canonical : "");
+        const country = addr.country || (placeType === "country" ? first.name || canonical : "");
+        const label =
+          placeType === "country"
+            ? formatPlaceLabel([country || first.name || canonical])
+            : broad
+            ? formatPlaceLabel([state || first.name || canonical, country])
+            : formatPlaceLabel([city, state, country]);
         const bbox = parseBbox(first.boundingbox);
-        if (bbox) {
-          return buildBboxMeta(bbox[0], bbox[1], bbox[2], bbox[3], {
-            name: first.name || canonical,
-            city,
-            state,
-            country,
-          });
-        }
+        const centerLat = Number(first.lat);
+        const centerLon = Number(first.lon);
+
+        // Prefer the exact OSM administrative boundary relation so city/state/country searches match true borders.
         if (first.osm_type === "relation" && first.osm_id) {
           return {
             type: "relation",
             id: Number(first.osm_id),
+            placeType,
             name: first.name || canonical,
             city,
             state,
             country,
-            centerLat: Number(first.lat),
-            centerLon: Number(first.lon),
+            centerLat: Number.isFinite(centerLat) ? centerLat : null,
+            centerLon: Number.isFinite(centerLon) ? centerLon : null,
+            bbox,
             searchRadiusMiles: null,
-            searchAreaLabel: city,
+            searchAreaLabel: label || first.name || canonical,
           };
+        }
+        if (bbox) {
+          return buildBboxMeta(bbox[0], bbox[1], bbox[2], bbox[3], {
+            placeType,
+            name: first.name || canonical,
+            city,
+            state,
+            country,
+            searchAreaLabel: label || first.name || canonical,
+          });
         }
       }
     }
@@ -373,21 +441,54 @@ async function resolveArea(areaName) {
       const features = Array.isArray(data?.features) ? data.features : [];
       const wanted = canonical.toLowerCase();
       const best =
-        features.find(
-          (f) => String(f?.properties?.name || "").toLowerCase() === wanted && Array.isArray(f?.properties?.extent)
-        ) ||
-        features.find((f) => Array.isArray(f?.properties?.extent)) ||
+        features.find((f) => String(f?.properties?.name || "").toLowerCase() === wanted) ||
+        features[0] ||
         null;
       if (best) {
-        const [west, north, east, south] = best.properties.extent.map(Number);
-        if ([west, north, east, south].every(Number.isFinite)) {
-          const props = best.properties || {};
-          return buildBboxMeta(south, north, west, east, {
-            name: props.city || props.name || canonical,
-            city: props.city || props.name || canonical,
-            state: props.state || "",
-            country: props.country || "",
-          });
+        const props = best.properties || {};
+        const placeType = String(props.osm_value || props.type || "").toLowerCase();
+        const broad = isBroadPlaceType(placeType);
+        const city = broad ? "" : props.city || props.name || canonical;
+        const state = placeType === "country" ? "" : props.state || (placeType === "state" ? props.name || canonical : "");
+        const country = props.country || (placeType === "country" ? props.name || canonical : "");
+        const label =
+          placeType === "country"
+            ? formatPlaceLabel([country || props.name || canonical])
+            : broad
+            ? formatPlaceLabel([state || props.name || canonical, country])
+            : formatPlaceLabel([city, state, country]);
+        const coords = Array.isArray(best.geometry?.coordinates) ? best.geometry.coordinates : null;
+        const centerLon = coords ? Number(coords[0]) : null;
+        const centerLat = coords ? Number(coords[1]) : null;
+
+        if (props.osm_type === "R" && props.osm_id) {
+          return {
+            type: "relation",
+            id: Number(props.osm_id),
+            placeType,
+            name: props.name || canonical,
+            city,
+            state,
+            country,
+            centerLat: Number.isFinite(centerLat) ? centerLat : null,
+            centerLon: Number.isFinite(centerLon) ? centerLon : null,
+            searchRadiusMiles: null,
+            searchAreaLabel: label || props.name || canonical,
+          };
+        }
+
+        if (Array.isArray(props.extent)) {
+          const [west, north, east, south] = props.extent.map(Number);
+          if ([west, north, east, south].every(Number.isFinite)) {
+            return buildBboxMeta(south, north, west, east, {
+              placeType,
+              name: props.name || canonical,
+              city,
+              state,
+              country,
+              searchAreaLabel: label || props.name || canonical,
+            });
+          }
         }
       }
     }
@@ -395,7 +496,7 @@ async function resolveArea(areaName) {
     // Fall through to Open-Meteo geocoding
   }
 
-  // 3) Try Open-Meteo Geocoding (no API key, friendly on shared cloud IPs like Render).
+  // 3) Try Open-Meteo Geocoding for metadata, then query Overpass by administrative boundary (no fixed radius).
   try {
     const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(canonical)}&count=1&format=json`;
     const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
@@ -405,21 +506,30 @@ async function resolveArea(areaName) {
       const lat = Number(first?.latitude);
       const lon = Number(first?.longitude);
       if (Number.isFinite(lat) && Number.isFinite(lon)) {
-        const radius = (first?.population || 0) >= 1_000_000 ? 18000 : 12000;
-        const radiusMi = roundMiles(radius);
+        const isCountry = /^PCLI/i.test(String(first?.feature_code || ""));
+        const isState = /^ADM1/i.test(String(first?.feature_code || ""));
+        const broad = isCountry || isState;
+        const name = first?.name || canonical;
+        const city = broad ? "" : name;
+        const state = isCountry ? "" : first?.admin1 || (isState ? name : "");
+        const country = first?.country || (isCountry ? name : "");
+        const label = isCountry
+          ? formatPlaceLabel([country || name])
+          : isState
+          ? formatPlaceLabel([state || name, country])
+          : formatPlaceLabel([city, state, country]);
         return {
-          type: "around",
-          lat,
-          lon,
-          radius,
+          type: "area_name",
+          placeType: isCountry ? "country" : isState ? "state" : "city",
           centerLat: lat,
           centerLon: lon,
-          name: first?.name || canonical,
-          city: first?.name || canonical,
-          state: first?.admin1 || "",
-          country: first?.country || "",
-          searchRadiusMiles: radiusMi,
-          searchAreaLabel: `${radiusMi} mi radius`,
+          name,
+          city,
+          state,
+          country,
+          original: String(areaName || "").trim(),
+          searchRadiusMiles: null,
+          searchAreaLabel: label || name,
         };
       }
     }
@@ -430,7 +540,7 @@ async function resolveArea(areaName) {
   return {
     type: "area_name",
     name: canonical,
-    city: canonical,
+    city: "",
     state: "",
     country: "",
     original: String(areaName || "").trim(),
@@ -448,7 +558,7 @@ export class OverpassAdapter {
   }
 
   validate(query) {
-    if (!this.categories.has(query.category)) {
+    if (query.category !== ALL_CATEGORIES_KEY && !this.categories.has(query.category)) {
       throw new Error(`${this.name} does not support category '${query.category}'`);
     }
     if (/["\\\n\r]/.test(query.area_name)) {
@@ -457,21 +567,19 @@ export class OverpassAdapter {
   }
 
   buildQuery(query, resolved = null) {
-    const tags = CATEGORY_TAGS[query.category];
-    if (resolved?.type === "bbox") {
-      const filter = `(${resolved.south},${resolved.west},${resolved.north},${resolved.east})`;
-      const clauses = tags.map(([key, value]) => `nwr["${key}"="${value}"]${filter};`).join("");
-      return `[out:json][timeout:25];(${clauses});out center ${query.limit};`;
-    }
-    if (resolved?.type === "around") {
-      const filter = `(around:${resolved.radius},${resolved.lat},${resolved.lon})`;
-      const clauses = tags.map(([key, value]) => `nwr["${key}"="${value}"]${filter};`).join("");
-      return `[out:json][timeout:25];(${clauses});out center ${query.limit};`;
-    }
+    const isAll = query.category === ALL_CATEGORIES_KEY;
+    const tags = isAll ? ALL_CATEGORY_TAGS : CATEGORY_TAGS[query.category];
+    const broad = isBroadPlaceType(resolved?.placeType);
+    const timeoutSec = broad || isAll ? 45 : 25;
     if (resolved?.type === "relation") {
       const areaId = 3600000000 + resolved.id;
       const clauses = tags.map(([key, value]) => `nwr["${key}"="${value}"](area.searchArea);`).join("");
-      return `[out:json][timeout:25];area(${areaId})->.searchArea;(${clauses});out center ${query.limit};`;
+      return `[out:json][timeout:${timeoutSec}];area(${areaId})->.searchArea;(${clauses});out center ${query.limit};`;
+    }
+    if (resolved?.type === "bbox") {
+      const filter = `(${resolved.south},${resolved.west},${resolved.north},${resolved.east})`;
+      const clauses = tags.map(([key, value]) => `nwr["${key}"="${value}"]${filter};`).join("");
+      return `[out:json][timeout:${timeoutSec}];(${clauses});out center ${query.limit};`;
     }
 
     const name = resolved?.name || normalizeAreaInput(query.area_name);
@@ -484,7 +592,7 @@ export class OverpassAdapter {
       `area["name"~"^${escaped}$",i]["boundary"="administrative"];` +
       `area["short_name"~"^${origEscaped}$",i]["boundary"="administrative"];`;
     return (
-      "[out:json][timeout:25];" +
+      `[out:json][timeout:${timeoutSec}];` +
       `(${areaMatchers})->.searchArea;` +
       `(${clauses});out center ${query.limit};`
     );
@@ -583,9 +691,9 @@ export class OverpassAdapter {
       return {
         records,
         meta: {
-          resolved_area_name: resolved?.city || resolved?.name || query.area_name,
-          search_radius_miles: resolved?.searchRadiusMiles ?? null,
-          search_area_label: resolved?.searchAreaLabel || query.area_name,
+          resolved_area_name: resolved?.searchAreaLabel || resolved?.name || query.area_name,
+          search_radius_miles: null,
+          search_area_label: resolved?.searchAreaLabel || resolved?.name || query.area_name,
           search_center_lat: centerLat,
           search_center_lon: centerLon,
         },

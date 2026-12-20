@@ -6,7 +6,6 @@ const DEFAULT_API =
   import.meta.env.VITE_API_URL ||
   (typeof window !== "undefined" ? window.location.origin : "");
 
-const API_STORAGE_KEY = "leadatlas_api_url";
 const PAGE_SIZE = 30;
 
 async function api(base, path, options = {}) {
@@ -61,18 +60,14 @@ function displayPhones(b) {
 
 export default function App() {
   const [view, setView] = useState("dashboard");
-  const [apiBase, setApiBase] = useState(
-    () => localStorage.getItem(API_STORAGE_KEY) || DEFAULT_API
-  );
-  const [apiDraft, setApiDraft] = useState(apiBase);
-  const [showConnection, setShowConnection] = useState(false);
+  const apiBase = DEFAULT_API;
 
   const [stats, setStats] = useState(null);
   const [businesses, setBusinesses] = useState([]);
   const [categories, setCategories] = useState([]);
   const [lastJob, setLastJob] = useState(null);
 
-  const [form, setForm] = useState({ category: "", area_name: "", limit: 50 });
+  const [form, setForm] = useState({ category: "all", area_name: "", limit: 50 });
   const [activeCategory, setActiveCategory] = useState("all");
   const [searchFilter, setSearchFilter] = useState("");
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
@@ -96,34 +91,20 @@ export default function App() {
       setBusinesses(list.items || []);
       const flat = Object.values(cats).flat();
       setCategories(flat);
-      setForm((f) => (f.category ? f : { ...f, category: flat[0] || "" }));
+      setForm((f) => (f.category ? f : { ...f, category: "all" }));
       if (Array.isArray(jobs) && jobs.length > 0) {
         setLastJob(jobs[0]);
       }
     } catch (err) {
       setStats(null);
       setBusinesses([]);
-      setError(`Cannot reach the API at ${apiBase}. ${err.message}`);
+      setError(`Unable to load data right now. ${err.message}`);
     }
   }, [apiBase]);
 
   useEffect(() => {
     refresh();
   }, [refresh]);
-
-  function saveApi(event) {
-    event.preventDefault();
-    const cleaned = apiDraft.trim().replace(/\/+$/, "") || DEFAULT_API;
-    localStorage.setItem(API_STORAGE_KEY, cleaned);
-    setApiBase(cleaned);
-    setApiDraft(cleaned);
-  }
-
-  function resetApi() {
-    localStorage.removeItem(API_STORAGE_KEY);
-    setApiBase(DEFAULT_API);
-    setApiDraft(DEFAULT_API);
-  }
 
   async function runJob(event) {
     event.preventDefault();
@@ -298,8 +279,6 @@ export default function App() {
             </div>
             {lastJob?.search_area_label && (
               <div className="hero-meta">
-                <span>{lastJob.resolved_area_name || lastJob.area_name}</span>
-                <span aria-hidden="true">·</span>
                 <span>{lastJob.search_area_label}</span>
               </div>
             )}
@@ -317,9 +296,9 @@ export default function App() {
           <section className="panel">
             <div className="panel-header">
               <h2>Run discovery</h2>
-              {lastJob?.search_radius_miles != null && (
+              {lastJob?.search_area_label && (
                 <span className="panel-meta">
-                  Last area: {lastJob.search_area_label || `${lastJob.search_radius_miles} mi radius`}
+                  Last area: {lastJob.search_area_label}
                 </span>
               )}
             </div>
@@ -329,6 +308,7 @@ export default function App() {
                 value={form.category}
                 onChange={(e) => setForm({ ...form, category: e.target.value })}
               >
+                <option value="all">All businesses</option>
                 {categories.map((c) => (
                   <option key={c} value={c}>
                     {c.replaceAll("_", " ")}
@@ -337,20 +317,24 @@ export default function App() {
               </select>
               <input
                 type="text"
-                placeholder="City or area, e.g. nyc, Toronto"
+                aria-label="City, state, or country"
+                placeholder="City, state, or country (e.g. nyc, Texas, USA)"
                 value={form.area_name}
                 onChange={(e) => setForm({ ...form, area_name: e.target.value })}
                 required
                 minLength={2}
               />
-              <input
-                type="number"
-                aria-label="Maximum results"
-                min="1"
-                max="500"
-                value={form.limit}
-                onChange={(e) => setForm({ ...form, limit: e.target.value })}
-              />
+              <label className="limit-field" title="Maximum number of businesses to fetch per run (1–500)">
+                <span>Max results</span>
+                <input
+                  type="number"
+                  aria-label="Maximum results"
+                  min="1"
+                  max="500"
+                  value={form.limit}
+                  onChange={(e) => setForm({ ...form, limit: e.target.value })}
+                />
+              </label>
               <button type="submit" disabled={runningJob}>
                 {runningJob ? "Searching…" : "Run job"}
               </button>
@@ -542,37 +526,6 @@ export default function App() {
                     </button>
                   </div>
                 )}
-              </>
-            )}
-          </section>
-
-          <section className="panel">
-            <div className="connection-toggle">
-              <div className="connection-label">
-                API endpoint: <strong>{apiBase}</strong>
-              </div>
-              <button
-                type="button"
-                className="secondary"
-                onClick={() => setShowConnection((s) => !s)}
-              >
-                {showConnection ? "Hide connection" : "Connection settings"}
-              </button>
-            </div>
-            {showConnection && (
-              <>
-                <form onSubmit={saveApi} className="api-form" style={{ marginTop: 14 }}>
-                  <input
-                    value={apiDraft}
-                    onChange={(e) => setApiDraft(e.target.value)}
-                    placeholder="https://leadatlas-api.onrender.com"
-                  />
-                  <button type="submit">Save</button>
-                  <button type="button" className="secondary" onClick={resetApi}>
-                    Use built-in
-                  </button>
-                </form>
-                <p className="hint">Stored in this browser only.</p>
               </>
             )}
           </section>

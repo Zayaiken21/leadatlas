@@ -39,6 +39,7 @@ html, body {
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   overflow-x: hidden;
+  overscroll-behavior-x: none;
 }
 
 /* Full-bleed artistic royal-blue glowing aurora backdrop (compositor-only transforms) */
@@ -393,8 +394,19 @@ html, body {
   min-width: 180px;
 }
 
+.limit-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.84rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .job-form input[type="number"] {
-  width: 96px;
+  width: 84px;
 }
 
 .job-form select {
@@ -692,8 +704,11 @@ tbody tr:hover {
   position: relative;
   flex: 1;
   width: 100%;
-  min-height: calc(100vh - 68px);
+  max-width: 100vw;
+  height: calc(100dvh - 68px);
+  min-height: 440px;
   overflow: hidden;
+  touch-action: none;
   display: flex;
   flex-direction: column;
 }
@@ -703,6 +718,8 @@ tbody tr:hover {
   inset: 0;
   width: 100%;
   height: 100%;
+  overflow: hidden;
+  touch-action: none;
   cursor: grab;
 }
 
@@ -719,33 +736,68 @@ tbody tr:hover {
   gap: 12px;
   color: var(--text-secondary);
   font-family: var(--font-display);
-  min-height: 480px;
+  min-height: 420px;
 }
 
 .globe-title-hud {
   position: absolute;
-  top: 20px;
-  left: 28px;
+  top: 16px;
+  left: 20px;
   z-index: 10;
   pointer-events: none;
-  max-width: 360px;
+  max-width: min(360px, calc(100vw - 40px));
 }
 
 .globe-title-hud h1 {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 1.35rem;
+  font-size: 1.25rem;
   font-weight: 700;
   letter-spacing: -0.02em;
   color: #f8fbff;
+  text-shadow: 0 2px 12px rgba(2, 6, 23, 0.85);
 }
 
 .globe-title-hud p {
-  margin: 4px 0 0;
-  font-size: 0.84rem;
+  margin: 3px 0 0;
+  font-size: 0.82rem;
   color: var(--muted);
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
+}
+
+.globe-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 6px;
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+
+.globe-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.globe-legend .dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.globe-legend .dot-gold {
+  background: #f59e0b;
+}
+
+.globe-legend .dot-cyan {
+  background: #38bdf8;
+}
+
+.globe-legend .dot-ice {
+  background: #bfdbfe;
 }
 
 /* Minimal pin card: strictly pin + address + name (no backdrop-filter over WebGL) */
@@ -812,61 +864,61 @@ tbody tr:hover {
   text-decoration: underline;
 }
 
-/* Unified collapsible bottom control dock (solid rgba surface — no backdrop-filter over WebGL) */
+/* Compact non-scrolling bottom control bar (solid rgba surface — no backdrop-filter over WebGL) */
 .globe-dock-wrap {
   position: absolute;
-  bottom: 20px;
-  left: 50%;
-  transform: translateX(-50%);
+  bottom: 14px;
+  left: 12px;
+  right: 12px;
   z-index: 12;
   display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 6px;
-  max-width: min(760px, 94vw);
-  transition: transform 240ms var(--ease-settle);
-}
-
-.globe-dock-wrap.collapsed {
-  transform: translate(-50%, calc(100% - 34px));
-}
-
-.globe-dock-toggle {
-  min-height: 28px;
-  padding: 4px 12px;
-  font-size: 0.78rem;
-  border-radius: 8px;
-  background: rgba(6, 15, 38, 0.92);
-  border: 1px solid rgba(96, 165, 250, 0.28);
-  color: var(--text-secondary);
-  box-shadow: none;
+  justify-content: center;
+  pointer-events: none;
 }
 
 .globe-dock {
+  pointer-events: auto;
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: center;
   gap: 8px;
   padding: 8px 10px;
   border-radius: 14px;
   background: rgba(6, 15, 38, 0.94);
   border: 1px solid rgba(96, 165, 250, 0.28);
-  box-shadow: 0 18px 42px -18px rgba(29, 78, 216, 0.82);
-  overflow-x: auto;
-  max-width: 94vw;
+  box-shadow: 0 14px 36px -18px rgba(29, 78, 216, 0.8);
+  max-width: min(680px, 100%);
+  width: fit-content;
+}
+
+.globe-dock-btns {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
 }
 
 .globe-dock button {
   min-height: 36px;
-  padding: 7px 14px;
-  font-size: 0.82rem;
+  padding: 6px 13px;
+  font-size: 0.8rem;
+}
+
+.globe-dock .zoom-btn {
+  width: 36px;
+  padding: 6px 0;
+  font-family: var(--font-mono);
+  font-size: 1rem;
+  font-weight: 700;
 }
 
 .globe-dock select {
   min-height: 36px;
   padding: 6px 10px;
-  font-size: 0.82rem;
-  max-width: 210px;
+  font-size: 0.8rem;
+  max-width: 220px;
+  min-width: 150px;
 }
 
 @media (max-width: 760px) {
@@ -963,7 +1015,6 @@ tbody tr:hover {
   .job-form select,
   .job-form input[type="text"],
   .job-form input:not([type="number"]),
-  .job-form input[type="number"],
   .job-form button,
   .api-form input,
   .api-form button,
@@ -971,6 +1022,16 @@ tbody tr:hover {
   .toolbar button {
     width: 100%;
     min-width: 0;
+    flex: none;
+  }
+
+  .limit-field {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .job-form input[type="number"] {
+    width: 100px;
     flex: none;
   }
 
@@ -1060,57 +1121,84 @@ tbody tr:hover {
     padding-top: 2px;
   }
 
-  /* Compact 3D Globe overlays on mobile */
+  /* Compact 3D Globe overlays locked cleanly inside mobile viewport */
   .globe-page {
-    min-height: calc(100vh - 58px);
+    height: calc(100dvh - 56px);
+    min-height: 400px;
+    width: 100%;
+    max-width: 100vw;
+    overflow: hidden;
   }
 
   .globe-title-hud {
-    top: 12px;
-    left: 14px;
-    right: 14px;
+    top: 10px;
+    left: 12px;
+    right: 12px;
     max-width: none;
   }
 
   .globe-title-hud h1 {
-    font-size: 1.12rem;
+    font-size: 1.05rem;
   }
 
   .globe-title-hud p {
-    font-size: 0.74rem;
+    font-size: 0.72rem;
     overflow-wrap: break-word;
+  }
+
+  .globe-legend {
+    font-size: 0.68rem;
+    gap: 8px;
+    margin-top: 4px;
   }
 
   .pin-card {
     top: auto;
-    bottom: 84px;
-    right: 12px;
-    left: 12px;
+    bottom: 112px;
+    right: 10px;
+    left: 10px;
     width: auto;
-    padding: 13px 14px;
+    padding: 12px 13px;
   }
 
   .globe-dock-wrap {
-    bottom: 12px;
-    max-width: calc(100vw - 20px);
+    bottom: 10px;
+    left: 10px;
+    right: 10px;
   }
 
   .globe-dock {
-    padding: 6px 8px;
+    width: 100%;
+    padding: 7px 8px;
     gap: 6px;
-    max-width: calc(100vw - 20px);
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .globe-dock-btns {
+    width: 100%;
+    justify-content: space-between;
+    gap: 5px;
   }
 
   .globe-dock button {
     min-height: 34px;
-    padding: 6px 10px;
-    font-size: 0.76rem;
+    padding: 6px 9px;
+    font-size: 0.74rem;
+    flex: 1 1 auto;
+  }
+
+  .globe-dock .zoom-btn {
+    flex: 0 0 34px;
+    width: 34px;
   }
 
   .globe-dock select {
     min-height: 34px;
-    max-width: 150px;
-    font-size: 0.76rem;
+    width: 100%;
+    max-width: none;
+    min-width: 0;
+    font-size: 0.75rem;
   }
 }
 

@@ -4,6 +4,7 @@ import { classifyActivity } from "./activity.js";
 import { settings } from "./config.js";
 import {
   findBusinessBySource,
+  getAllBusinessesForExport,
   getBusinessesByCategory,
   insertBusiness,
   newId,
@@ -100,7 +101,7 @@ function buildBusiness(raw, source, areaMeta = null) {
     category: raw.category,
     country: raw.country || "",
     region: raw.region || "",
-    city: raw.city || areaMeta?.resolved_area_name || "",
+    city: raw.city || "",
     address: raw.address || "",
     phone: initialPhones[0] || null,
     phones: initialPhones,
@@ -212,7 +213,11 @@ export async function runDiscovery(adapter, query) {
   }
 
   job.fetched_count = rawRecords.length;
-  const seen = getBusinessesByCategory(query.category).map(candidateOf);
+  const seen = (
+    query.category === "all"
+      ? getAllBusinessesForExport()
+      : getBusinessesByCategory(query.category)
+  ).map(candidateOf);
 
   for (const raw of rawRecords) {
     if (findBusinessBySource(adapter.name, raw.source_id)) {
