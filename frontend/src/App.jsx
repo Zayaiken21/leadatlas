@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 
-const DEFAULT_API = import.meta.env.VITE_API_URL || "http://localhost:8000";
+const DEFAULT_API = import.meta.env.VITE_API_URL || (typeof window !== "undefined" ? window.location.origin : "");
 
 async function api(base, path, options = {}) {
-  const response = await fetch(`${base}${path}`, {
+  const cleanedBase = (base || "").replace(/\/+$/, "");
+  const response = await fetch(`${cleanedBase}${path}`, {
     headers: { "Content-Type": "application/json" },
     ...options,
   });
@@ -25,8 +26,10 @@ const STAT_LABELS = [
   ["awaiting_verification", "Awaiting verification"],
 ];
 
+const API_STORAGE_KEY = "leadatlas_api_url";
+
 export default function App() {
-  const [apiBase, setApiBase] = useState(() => localStorage.getItem("leadatlas_api") || DEFAULT_API);
+  const [apiBase, setApiBase] = useState(() => localStorage.getItem(API_STORAGE_KEY) || DEFAULT_API);
   const [apiDraft, setApiDraft] = useState(apiBase);
   const [stats, setStats] = useState(null);
   const [businesses, setBusinesses] = useState([]);
@@ -61,9 +64,16 @@ export default function App() {
 
   function saveApi(event) {
     event.preventDefault();
-    const cleaned = apiDraft.trim().replace(/\/+$/, "");
-    localStorage.setItem("leadatlas_api", cleaned);
+    const cleaned = apiDraft.trim().replace(/\/+$/, "") || DEFAULT_API;
+    localStorage.setItem(API_STORAGE_KEY, cleaned);
     setApiBase(cleaned);
+    setApiDraft(cleaned);
+  }
+
+  function resetApi() {
+    localStorage.removeItem(API_STORAGE_KEY);
+    setApiBase(DEFAULT_API);
+    setApiDraft(DEFAULT_API);
   }
 
   async function runJob(event) {
@@ -112,6 +122,7 @@ export default function App() {
             placeholder="https://your-api.onrender.com"
           />
           <button type="submit">Save</button>
+          <button type="button" onClick={resetApi}>Use built-in</button>
         </form>
         <p className="hint">Currently using {apiBase}. Stored in this browser only.</p>
         {error && <p className="error">{error}</p>}

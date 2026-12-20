@@ -1,0 +1,241 @@
+// Use-case layer shared by the API: discovery, verification, activity and scoring.
+
+import { classifyActivity } from "./activity.js";
+import { settings } from "./config.js";
+import {
+  findBusinessBySource,
+  getBusinessesByCategory,
+  insertBusiness,
+  newId,
+  saveJob,
+  utcNow,
+} from "./db.js";
+import { isDuplicate, normalizeName } from "./matching.js";
+import { measurePerformance } from "./pagespeed.js";
+import { scoreOpportunity } from "./scoring.js";
+import { SourceError } from "./sources/base.js";
+import {
+  checkWebsite,
+  classifyWebsite,
+  isThirdPartyUrl,
+  noWebsiteConfidence,
+} from "./verification.js";
+
+export const WEBSITE_REASONS = {
+  official_verified:
+    "Official site reachable over HTTPS, names match, and contact or booking cues found.",
+  needs_improvement:
+    "Site is reachable but missing HTTPS, a mobile viewport, or a clear contact or booking call to action.",
+  inaccessible: "Site returned an error or could not be reached.",
+  technical_error: "Site has a TLS or certificate problem.",
+  social_only:
+    "Only a social media profile is linked; it is not treated as an official website.",
+  directory_only:
+    "Only a third-party directory listing is linked; it is not treated as an official website.",
+  website_status_uncertain:
+    "Ownership could not be matched or the site could not be checked (for example, robots.txt disallows it).",
+};
+
+export function rescore(b) {
+  const result = scoreOpportunity({
+    websiteStatus: b.website_status,
+    mobileOk: b.website_mobile_ok,
+    performanceScore: b.website_performance_score,
+    hasOnlineBooking: b.has_online_booking,
+    hasContactChannel: Boolean(b.phone || b.email),
+    activityStatus: b.activity_status,
+    activityConfidence: b.activity_confidence,
+    noWebsiteConfidence: b.no_website_confidence,
+  });
+  b.opportunity_score = result.score;
+  b.score_explanations = result.explanations;
+}
+
+export function applyActivity(b, result) {
+  b.activity_status = result.status;
+  b.activity_confidence = result.confidence;
+  b.activity_evidence_date = result.evidence_date;
+  b.activity_reason = String(result.reason || "").slice(0, 500);
+}
+
+export function assessNoWebsite(b) {
+  b.website_status = "no_website";
+  b.website_mobile_ok = null;
+  b.no_website_confidence = noWebsiteConfidence({
+    source_record_has_no_website: true,
+    independent_search: null,
+  });
+  b.website_reason =
+    b.no_website_confidence === "high"
+      ? "Absence confirmed by two independent methods."
+      : "Source record lists no website. No independent check has confirmed this yet.";
+}
+
+function buildBusiness(raw, source) {
+  const now = utcNow();
+  const b = {
+    id: newId(),
+    name: raw.name,
+    normalized_name: normalizeName(raw.name),
+    category: raw.category,
+    country: raw.country || "",
+    region: raw.region || "",
+    city: raw.city || "",
+    address: raw.address || "",
+    phone: raw.phone || null,
+    email: raw.email || null,
+    website: raw.website || null,
+    latitude: raw.latitude ?? null,
+    longitude: raw.longitude ?? null,
+    has_online_booking: Boolean(raw.has_online_booking),
+    source,
+    source_id: raw.source_id,
+    source_retrieved_at: now,
+    activity_status: "activity_uncertain",
+    activity_confidence: 0.0,
+    activity_evidence_date: null,
+    activity_reason: "",
+    website_status: "unchecked",
+    website_mobile_ok: null,
+    website_performance_score: null,
+    website_performance_error: null,
+    website_checked_at: null,
+    website_reason: "",
+    no_website_confidence: "unverified",
+    opportunity_score: null,
+    score_explanations: [],
+    lead_status: "new_discovery",
+    notes: "",
+    created_at: now,
+    updated_at: now,
+  };
+  if (!raw.website) {
+    assessNoWebsite(b);
+  }
+  applyActivity(b, classifyActivity({ now: new Date(), evidence: [] }));
+  rescore(b);
+  return b;
+}
+
+function candidateOf(b) {
+  return {
+    name: b.name,
+    latitude: b.latitude,
+    longitude: b.longitude,
+    website: b.website,
+    city: b.city,
+  };
+}
+
+export async function runDiscovery(adapter, query) {
+  adapter.validate(query);
+
+  const job = saveJob({
+    id: newId(),
+    source: adapter.name,
+    category: query.category,
+    area_name: query.area_name,
+    status: "running",
+    requested_limit: query.limit,
+    fetched_count: 0,
+    inserted_count: 0,
+    duplicate_count: 0,
+    error_message: null,
+    created_at: utcNow(),
+    finished_at: null,
+  });
+
+  let rawRecords;
+  try {
+    rawRecords = await adapter.search(query);
+  } catch (err) {
+    if (err instanceof SourceError || err?.name === "SourceError") {
+      console.warn(`Discovery job ${job.id} failed: ${err.message}`);
+      job.status = "failed";
+      job.error_message = err.message;
+      job.finished_at = utcNow();
+      return job;
+    }
+    job.status = "failed";
+    job.error_message = String(err?.message || err);
+    job.finished_at = utcNow();
+    return job;
+  }
+
+  job.fetched_count = rawRecords.length;
+  const seen = getBusinessesByCategory(query.category).map(candidateOf);
+
+  for (const raw of rawRecords) {
+    if (findBusinessBySource(adapter.name, raw.source_id)) {
+      job.duplicate_count += 1;
+      continue;
+    }
+    const candidate = candidateOf(raw);
+    if (seen.some((other) => isDuplicate(candidate, other))) {
+      job.duplicate_count += 1;
+      continue;
+    }
+    insertBusiness(buildBusiness(raw, adapter.name));
+    seen.push(candidate);
+    job.inserted_count += 1;
+  }
+
+  job.status = job.fetched_count >= query.limit ? "partial" : "completed";
+  job.error_message = null;
+  job.finished_at = utcNow();
+  return job;
+}
+
+export async function verifyBusinessWebsite(b, fetchImpl, performanceFetchImpl) {
+  if (!b.website) {
+    assessNoWebsite(b);
+    b.website_performance_score = null;
+    b.website_performance_error = null;
+  } else {
+    const check = isThirdPartyUrl(b.website) ? null : await checkWebsite(b.website, fetchImpl);
+    const status = classifyWebsite(b.website, check, b.name);
+    b.website_status = status;
+    b.website_mobile_ok = check && check.reachable ? Boolean(check.hasViewportMeta) : null;
+    if (
+      settings.pagespeedEnabled &&
+      check &&
+      check.reachable &&
+      status !== "social_only" &&
+      status !== "directory_only"
+    ) {
+      const perf = await measurePerformance(
+        check.finalUrl || b.website,
+        "mobile",
+        performanceFetchImpl
+      );
+      b.website_performance_score = perf.score;
+      b.website_performance_error = perf.error ? perf.error.slice(0, 300) : null;
+    } else {
+      b.website_performance_score = null;
+      b.website_performance_error = null;
+    }
+    let reason = WEBSITE_REASONS[status] || "";
+    if (check?.error && (status === "inaccessible" || status === "technical_error")) {
+      reason = `${reason} Detail: ${check.error}`;
+    }
+    b.website_reason = reason.slice(0, 500);
+  }
+  const now = utcNow();
+  b.website_checked_at = now;
+  b.updated_at = now;
+  rescore(b);
+  return b;
+}
+
+export function applyActivityEvidence(b, evidence, permanentlyClosed, temporarilyClosed) {
+  const result = classifyActivity({
+    now: new Date(),
+    evidence,
+    permanentlyClosed,
+    temporarilyClosed,
+  });
+  applyActivity(b, result);
+  b.updated_at = utcNow();
+  rescore(b);
+  return b;
+}
