@@ -197,8 +197,11 @@ function resolveBusinessCity(tags, lat, lon, areaMeta) {
 
 export function parseElements(payload, category, areaMeta = null) {
   const records = [];
+  const isBroad = isBroadPlaceType(areaMeta?.placeType);
   const hasCenter =
-    Number.isFinite(areaMeta?.centerLat) && Number.isFinite(areaMeta?.centerLon);
+    !isBroad &&
+    Number.isFinite(areaMeta?.centerLat) &&
+    Number.isFinite(areaMeta?.centerLon);
 
   for (const element of payload?.elements || []) {
     const tags = element.tags || {};
@@ -675,6 +678,7 @@ export class OverpassAdapter {
 
       const records = parseElements(payload, query.category, resolved);
       // Compute center if area_name fallback didn't have one
+      const isBroad = isBroadPlaceType(resolved?.placeType);
       let centerLat = resolved?.centerLat ?? null;
       let centerLon = resolved?.centerLon ?? null;
       if (!Number.isFinite(centerLat) || !Number.isFinite(centerLon)) {
@@ -682,11 +686,16 @@ export class OverpassAdapter {
         if (coords.length > 0) {
           centerLat = coords.reduce((sum, r) => sum + r.latitude, 0) / coords.length;
           centerLon = coords.reduce((sum, r) => sum + r.longitude, 0) / coords.length;
-          for (const rec of records) {
-            rec.distance_miles = roundMiles(haversineM(centerLat, centerLon, rec.latitude, rec.longitude));
+          if (!isBroad) {
+            for (const rec of records) {
+              rec.distance_miles = roundMiles(haversineM(centerLat, centerLon, rec.latitude, rec.longitude));
+            }
           }
         }
       }
+      const distanceOrigin = !isBroad && (resolved?.city || resolved?.name)
+        ? `${resolved.city || resolved.name} center`
+        : null;
 
       return {
         records,
@@ -694,6 +703,7 @@ export class OverpassAdapter {
           resolved_area_name: resolved?.searchAreaLabel || resolved?.name || query.area_name,
           search_radius_miles: null,
           search_area_label: resolved?.searchAreaLabel || resolved?.name || query.area_name,
+          search_distance_origin: distanceOrigin,
           search_center_lat: centerLat,
           search_center_lon: centerLon,
         },

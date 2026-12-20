@@ -116,6 +116,7 @@ function buildBusiness(raw, source, areaMeta = null) {
     longitude: raw.longitude ?? null,
     distance_miles: raw.distance_miles ?? null,
     search_area_label: areaMeta?.search_area_label || null,
+    search_distance_origin: areaMeta?.search_distance_origin || null,
     has_online_booking: Boolean(raw.has_online_booking),
     source,
     source_id: raw.source_id,
@@ -168,8 +169,10 @@ export async function runDiscovery(adapter, query) {
     resolved_area_name: null,
     search_radius_miles: null,
     search_area_label: null,
+    search_distance_origin: null,
     search_center_lat: null,
     search_center_lon: null,
+    business_ids: [],
     status: "running",
     requested_limit: query.limit,
     fetched_count: 0,
@@ -208,32 +211,40 @@ export async function runDiscovery(adapter, query) {
     job.resolved_area_name = areaMeta.resolved_area_name ?? null;
     job.search_radius_miles = areaMeta.search_radius_miles ?? null;
     job.search_area_label = areaMeta.search_area_label ?? null;
+    job.search_distance_origin = areaMeta.search_distance_origin ?? null;
     job.search_center_lat = areaMeta.search_center_lat ?? null;
     job.search_center_lon = areaMeta.search_center_lon ?? null;
   }
 
   job.fetched_count = rawRecords.length;
-  const seen = (
+  const existingPool =
     query.category === "all"
       ? getAllBusinessesForExport()
-      : getBusinessesByCategory(query.category)
-  ).map(candidateOf);
+      : getBusinessesByCategory(query.category);
+  const seen = existingPool.map((b) => ({ ...candidateOf(b), _id: b.id }));
+  const runIds = new Set();
 
   for (const raw of rawRecords) {
-    if (findBusinessBySource(adapter.name, raw.source_id)) {
+    const existingBySource = findBusinessBySource(adapter.name, raw.source_id);
+    if (existingBySource) {
       job.duplicate_count += 1;
+      runIds.add(existingBySource.id);
       continue;
     }
     const candidate = candidateOf(raw);
-    if (seen.some((other) => isDuplicate(candidate, other))) {
+    const dup = seen.find((other) => isDuplicate(candidate, other));
+    if (dup) {
       job.duplicate_count += 1;
+      if (dup._id) runIds.add(dup._id);
       continue;
     }
-    insertBusiness(buildBusiness(raw, adapter.name, areaMeta));
-    seen.push(candidate);
+    const created = insertBusiness(buildBusiness(raw, adapter.name, areaMeta));
+    seen.push({ ...candidate, _id: created.id });
+    runIds.add(created.id);
     job.inserted_count += 1;
   }
 
+  job.business_ids = [...runIds];
   job.status = job.fetched_count >= query.limit ? "partial" : "completed";
   job.error_message = null;
   job.finished_at = utcNow();

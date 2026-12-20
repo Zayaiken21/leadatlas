@@ -4,6 +4,7 @@ import {
   computeStats,
   getAllBusinessesForExport,
   getBusinessById,
+  getJobById,
   LEAD_STATUSES,
   listJobs,
   queryBusinesses,
@@ -94,6 +95,13 @@ router.get("/businesses", (req, res) => {
   const rawOffset = req.query.offset === undefined ? 0 : Number(req.query.offset);
   const offset = Number.isInteger(rawOffset) ? Math.max(0, rawOffset) : 0;
 
+  const jobId = req.query.job_id ? String(req.query.job_id) : undefined;
+  let ids;
+  if (jobId) {
+    const job = getJobById(jobId);
+    ids = new Set(job?.business_ids || []);
+  }
+
   const items = queryBusinesses({
     country,
     category,
@@ -101,6 +109,7 @@ router.get("/businesses", (req, res) => {
     website_status,
     normalizedQuery: q ? normalizeName(q) : undefined,
     min_score: Number.isFinite(min_score) ? min_score : undefined,
+    ids,
     limit,
     offset,
   });
@@ -207,7 +216,13 @@ router.get("/export", (req, res) => {
   }
   const category = req.query.category ? String(req.query.category) : undefined;
   const country = req.query.country ? String(req.query.country) : undefined;
-  const rows = getAllBusinessesForExport({ category, country });
+  const jobId = req.query.job_id ? String(req.query.job_id) : undefined;
+  let ids;
+  if (jobId) {
+    const job = getJobById(jobId);
+    ids = new Set(job?.business_ids || []);
+  }
+  const rows = getAllBusinessesForExport({ category, country, ids });
   const { mediaType, body } = exportBusinesses(rows, format);
   res.setHeader("Content-Type", mediaType);
   res.setHeader("Content-Disposition", `attachment; filename="leadatlas-export.${format}"`);

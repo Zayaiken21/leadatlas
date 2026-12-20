@@ -68,6 +68,7 @@ export default function App() {
   const [lastJob, setLastJob] = useState(null);
 
   const [form, setForm] = useState({ category: "all", area_name: "", limit: 50 });
+  const [runScope, setRunScope] = useState("current");
   const [activeCategory, setActiveCategory] = useState("all");
   const [searchFilter, setSearchFilter] = useState("");
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
@@ -79,29 +80,36 @@ export default function App() {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (overrideJob = null, overrideScope = null) => {
     setError("");
     try {
-      const [s, list, cats, jobs] = await Promise.all([
+      const [s, cats, jobs] = await Promise.all([
         api(apiBase, "/api/stats"),
-        api(apiBase, "/api/businesses?limit=500"),
         api(apiBase, "/api/categories"),
-        api(apiBase, "/api/discovery/jobs?limit=1").catch(() => []),
+        api(apiBase, "/api/discovery/jobs?limit=5").catch(() => []),
       ]);
+      const latestJob = overrideJob || (Array.isArray(jobs) && jobs.length > 0 ? jobs[0] : null);
+      const effectiveScope = overrideScope || runScope;
+      const jobQuery =
+        effectiveScope === "current" && latestJob?.id
+          ? `/api/businesses?job_id=${encodeURIComponent(latestJob.id)}&limit=500`
+          : "/api/businesses?limit=500";
+      const list = await api(apiBase, jobQuery);
+
       setStats(s);
       setBusinesses(list.items || []);
       const flat = Object.values(cats).flat();
       setCategories(flat);
       setForm((f) => (f.category ? f : { ...f, category: "all" }));
-      if (Array.isArray(jobs) && jobs.length > 0) {
-        setLastJob(jobs[0]);
+      if (latestJob) {
+        setLastJob(latestJob);
       }
     } catch (err) {
       setStats(null);
       setBusinesses([]);
       setError(`Unable to load data right now. ${err.message}`);
     }
-  }, [apiBase]);
+  }, [apiBase, runScope]);
 
   useEffect(() => {
     refresh();
@@ -118,15 +126,17 @@ export default function App() {
         body: JSON.stringify({ ...form, limit: Number(form.limit) }),
       });
       setLastJob(job);
-      setActiveCategory(form.category);
+      setRunScope("current");
+      setActiveCategory("all");
       setSearchFilter("");
+      setVerifyFeedback({});
       setVisibleCount(PAGE_SIZE);
       const areaNote = job.search_area_label ? ` · ${job.search_area_label}` : "";
       setMessage(
         `Job ${job.status}: fetched ${job.fetched_count}, inserted ${job.inserted_count}, duplicates ${job.duplicate_count}${areaNote}` +
           (job.error_message ? ` — ${job.error_message}` : "")
       );
-      await refresh();
+      await refresh(job, "current");
     } catch (err) {
       setMessage("");
       setError(err.message);
@@ -221,14 +231,49 @@ export default function App() {
     [filteredBusinesses, visibleCount]
   );
 
+  const displayedStats = useMemo(() => {
+    if (runScope !== "current" || !lastJob) return stats;
+    const countries = new Set();
+    const cities = new Set();
+    let verified = 0;
+    let likely = 0;
+    let noSite = 0;
+    let redesign = 0;
+    let high = 0;
+    let awaiting = 0;
+    for (const b of businesses) {
+      if (b.country) countries.add(b.country);
+      if (b.city) cities.add(`${b.country}\0${b.city}`);
+      if (b.activity_status === "verified_active") verified++;
+      if (b.activity_status === "likely_active") likely++;
+      if (b.website_status === "no_website") noSite++;
+      if (b.website_status === "needs_improvement") redesign++;
+      if (b.opportunity_score !== null && b.opportunity_score >= 75) high++;
+      if (!b.website_checked_at) awaiting++;
+    }
+    return {
+      total_businesses: businesses.length,
+      verified_active: verified,
+      likely_active: likely,
+      without_website: noSite,
+      needs_redesign: redesign,
+      high_priority_opportunities: high,
+      countries_covered: countries.size,
+      cities_covered: cities.size,
+      awaiting_verification: awaiting,
+    };
+  }, [runScope, lastJob, stats, businesses]);
+
   const exportUrl =
     `${(apiBase || "").replace(/\/+$/, "")}/api/export?format=csv` +
+    (runScope === "current" && lastJob?.id ? `&job_id=${encodeURIComponent(lastJob.id)}` : "") +
     (activeCategory !== "all" ? `&category=${encodeURIComponent(activeCategory)}` : "");
   const uncheckedWithSite = useMemo(
     () => categoryBusinesses.filter((b) => b.website && !b.website_checked_at).length,
     [categoryBusinesses]
   );
   const activeCategoryLabel = activeCategory === "all" ? "" : formatStatus(activeCategory);
+  const distanceOriginLabel = lastJob?.search_distance_origin || null;
 
   return (
     <div className="shell">
@@ -309,7 +354,7 @@ export default function App() {
           <section className="stats" aria-label="Summary statistics">
             {STAT_LABELS.map(([key, label]) => (
               <div className="card" key={key}>
-                <span className="value">{stats ? stats[key] : "—"}</span>
+                <span className="value">{displayedStats ? displayedStats[key] : "—"}</span>
                 <span className="label">{label}</span>
               </div>
             ))}
@@ -400,35 +445,66 @@ export default function App() {
               </div>
             </div>
 
-            {categoryCounts.length > 0 && (
-              <div className="category-tabs" role="tablist" aria-label="Filter by category">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeCategory === "all"}
-                  className={`cat-tab${activeCategory === "all" ? " active" : ""}`}
-                  onClick={() => {
-                    setActiveCategory("all");
-                    setVisibleCount(PAGE_SIZE);
-                  }}
-                >
-                  All ({businesses.length})
-                </button>
-                {categoryCounts.map(([cat, count]) => (
-                  <button
-                    key={cat}
-                    type="button"
-                    role="tab"
-                    aria-selected={activeCategory === cat}
-                    className={`cat-tab${activeCategory === cat ? " active" : ""}`}
-                    onClick={() => {
-                      setActiveCategory(cat);
-                      setVisibleCount(PAGE_SIZE);
-                    }}
-                  >
-                    {formatStatus(cat)} ({count})
-                  </button>
-                ))}
+            {(lastJob?.id || categoryCounts.length > 0) && (
+              <div className="category-tabs" role="tablist" aria-label="Filter by run and category">
+                {lastJob?.id && (
+                  <>
+                    <button
+                      type="button"
+                      className={`cat-tab${runScope === "current" ? " active" : ""}`}
+                      onClick={() => {
+                        setRunScope("current");
+                        setActiveCategory("all");
+                        setVisibleCount(PAGE_SIZE);
+                      }}
+                    >
+                      Latest run
+                    </button>
+                    <button
+                      type="button"
+                      className={`cat-tab${runScope === "all" ? " active" : ""}`}
+                      onClick={() => {
+                        setRunScope("all");
+                        setActiveCategory("all");
+                        setVisibleCount(PAGE_SIZE);
+                      }}
+                    >
+                      All runs
+                    </button>
+                    {categoryCounts.length > 1 && <span className="tab-divider" aria-hidden="true" />}
+                  </>
+                )}
+                {categoryCounts.length > 1 && (
+                  <>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeCategory === "all"}
+                      className={`cat-tab${activeCategory === "all" ? " active" : ""}`}
+                      onClick={() => {
+                        setActiveCategory("all");
+                        setVisibleCount(PAGE_SIZE);
+                      }}
+                    >
+                      All ({businesses.length})
+                    </button>
+                    {categoryCounts.map(([cat, count]) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        role="tab"
+                        aria-selected={activeCategory === cat}
+                        className={`cat-tab${activeCategory === cat ? " active" : ""}`}
+                        onClick={() => {
+                          setActiveCategory(cat);
+                          setVisibleCount(PAGE_SIZE);
+                        }}
+                      >
+                        {formatStatus(cat)} ({count})
+                      </button>
+                    ))}
+                  </>
+                )}
               </div>
             )}
 
@@ -448,7 +524,9 @@ export default function App() {
                       <tr>
                         <th>Business</th>
                         <th>City</th>
-                        <th className="num">Miles</th>
+                        <th className="num">
+                          {distanceOriginLabel ? `Mi (${distanceOriginLabel})` : "From center"}
+                        </th>
                         <th>Phone numbers</th>
                         <th>Website</th>
                         <th>Activity</th>
@@ -484,8 +562,17 @@ export default function App() {
                                 <div className="biz-sub">{b.region}</div>
                               ) : null}
                             </td>
-                            <td className="num" data-label="Miles">
-                              {b.distance_miles != null ? `${b.distance_miles} mi` : "—"}
+                            <td
+                              className="num"
+                              data-label={
+                                b.search_distance_origin
+                                  ? `From ${b.search_distance_origin}`
+                                  : "From center"
+                              }
+                            >
+                              {b.distance_miles != null && b.search_distance_origin
+                                ? `${b.distance_miles} mi`
+                                : "—"}
                             </td>
                             <td data-label="Phone">
                               {phones.length === 0 ? (

@@ -2,14 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
-import { createEarthTextures } from "./worldMapData.js";
+import { createEarthTextures, latToY, lonToX, TEX_H, TEX_W } from "./worldMapData.js";
 
 const GLOBE_RADIUS = 1.65;
-const BASE_GLOBAL_DISTANCE = 4.9;
-const BASE_AREA_DISTANCE = 2.55;
-const BASE_PIN_DISTANCE = 1.96;
+const BASE_GLOBAL_DISTANCE = 5.05;
+const BASE_AREA_DISTANCE = 2.65;
+const BASE_PIN_DISTANCE = 2.02;
 
-// Reusable module-scope math helpers (zero per-frame allocations)
 const _vecA = new THREE.Vector3();
 const _vecB = new THREE.Vector3();
 const _vecProj = new THREE.Vector3();
@@ -33,10 +32,9 @@ function latLonToVec3(lat, lon, radius, out = new THREE.Vector3()) {
   return out;
 }
 
-// Automatically pull camera back on portrait mobile screens so the entire Earth fits cleanly
 function getAspectFit(aspect) {
   if (!Number.isFinite(aspect) || aspect >= 1) return 1;
-  return Math.min(2.35, 1.06 / Math.max(aspect, 0.42));
+  return Math.min(2.35, 1.12 / Math.max(aspect, 0.42));
 }
 
 function detectSoftwareGl() {
@@ -67,12 +65,273 @@ function computeBaseFocusDistance(pins) {
     if (p._pinLon > maxLon) maxLon = p._pinLon;
   }
   const span = Math.max(maxLat - minLat, maxLon - minLon);
-  if (span <= 0.45) return 2.24;
-  if (span <= 1.8) return BASE_AREA_DISTANCE;
-  if (span <= 7) return 3.05;
-  if (span <= 18) return 3.75;
-  if (span <= 36) return 4.42;
+  if (span <= 0.45) return 2.3;
+  if (span <= 2.2) return BASE_AREA_DISTANCE;
+  if (span <= 8) return 3.2;
+  if (span <= 20) return 3.9;
+  if (span <= 42) return 4.65;
   return BASE_GLOBAL_DISTANCE;
+}
+
+function pinHex(b) {
+  if (Number(b.opportunity_score) >= 75) return "#d97706"; // Antique burnished gold
+  if (b.website_status === "no_website") return "#dc2626"; // Vintage crimson wax seal
+  return "#1d4ed8"; // Classic royal sapphire
+}
+
+function pinInt(b) {
+  if (Number(b.opportunity_score) >= 75) return 0xf59e0b;
+  if (b.website_status === "no_website") return 0xdc2626;
+  return 0x1d4ed8;
+}
+
+// Interactive 2D vintage illustrated atlas map using the exact same 1900s artwork
+function VintageMap2D({ pinnedBusinesses, selected, onSelect, apiRef }) {
+  const canvasRef = useRef(null);
+  const viewRef = useRef({ cx: TEX_W * 0.5, cy: TEX_H * 0.5, zoom: 1.0 });
+  const dragRef = useRef({ active: false, lastX: 0, lastY: 0, moved: false });
+  const [hoverId, setHoverId] = useState(null);
+
+  const fitToPins = (pins) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const w = canvas.clientWidth || 320;
+    const h = canvas.clientHeight || 320;
+    if (!pins || pins.length === 0) {
+      viewRef.current = { cx: TEX_W * 0.5, cy: TEX_H * 0.5, zoom: Math.max(w / TEX_W, h / TEX_H) };
+      return;
+    }
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const b of pins) {
+      const x = lonToX(b._pinLon);
+      const y = latToY(b._pinLat);
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    const spanX = Math.max(24, maxX - minX);
+    const spanY = Math.max(18, maxY - minY);
+    const pad = 0.62;
+    const zoom = THREE.MathUtils.clamp(
+      Math.min((w * pad) / spanX, (h * pad) / spanY),
+      Math.max(w / TEX_W, h / TEX_H),
+      26
+    );
+    viewRef.current = { cx: (minX + maxX) / 2, cy: (minY + maxY) / 2, zoom };
+  };
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return undefined;
+    const ctx = canvas.getContext("2d");
+    const { colorCanvas } = createEarthTextures();
+    let raf = 0;
+
+    const draw = () => {
+      const w = Math.max(canvas.clientWidth, 1);
+      const h = Math.max(canvas.clientHeight, 1);
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      const minZoom = Math.max(w / TEX_W, h / TEX_H);
+      const v = viewRef.current;
+      v.zoom = THREE.MathUtils.clamp(v.zoom, minZoom, 32);
+      const halfTexW = (w / 2) / v.zoom;
+      const halfTexH = (h / 2) / v.zoom;
+      v.cx = THREE.MathUtils.clamp(v.cx, halfTexW, TEX_W - halfTexW);
+      v.cy = THREE.MathUtils.clamp(v.cy, halfTexH, TEX_H - halfTexH);
+
+      ctx.fillStyle = "#10283d";
+      ctx.fillRect(0, 0, w, h);
+
+      ctx.drawImage(
+        colorCanvas,
+        w / 2 - v.cx * v.zoom,
+        h / 2 - v.cy * v.zoom,
+        TEX_W * v.zoom,
+        TEX_H * v.zoom
+      );
+
+      // Subtle antique brass vignette frame around the 2D atlas map
+      const vig = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.35, w / 2, h / 2, Math.max(w, h) * 0.72);
+      vig.addColorStop(0, "rgba(0,0,0,0)");
+      vig.addColorStop(1, "rgba(10, 18, 30, 0.42)");
+      ctx.fillStyle = vig;
+      ctx.fillRect(0, 0, w, h);
+
+      // Bold unmistakable 1900s cartographic push-pins
+      for (const b of pinnedBusinesses) {
+        const sx = w / 2 + (lonToX(b._pinLon) - v.cx) * v.zoom;
+        const sy = h / 2 + (latToY(b._pinLat) - v.cy) * v.zoom;
+        if (sx < -24 || sx > w + 24 || sy < -24 || sy > h + 24) continue;
+        const isSel = selected?.id === b.id;
+        const isHov = hoverId === b.id;
+        const r = isSel ? 9 : isHov ? 8 : 6.5;
+
+        // Ground shadow
+        ctx.fillStyle = "rgba(18, 12, 6, 0.42)";
+        ctx.beginPath();
+        ctx.ellipse(sx, sy + 2, r * 0.85, r * 0.42, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Short brass pin needle
+        ctx.strokeStyle = "#d4a84f";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy + 1);
+        ctx.lineTo(sx, sy - r * 1.45);
+        ctx.stroke();
+
+        // Bold glossy enamel push-pin head
+        const hy = sy - r * 1.75;
+        ctx.fillStyle = isSel ? "#fef08a" : pinHex(b);
+        ctx.beginPath();
+        ctx.arc(sx, hy, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.lineWidth = isSel ? 2.4 : 1.7;
+        ctx.strokeStyle = "#fff8eb";
+        ctx.stroke();
+
+        // Tiny specular highlight dot
+        ctx.fillStyle = "rgba(255, 255, 255, 0.62)";
+        ctx.beginPath();
+        ctx.arc(sx - r * 0.3, hy - r * 0.3, r * 0.25, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Clean label for hovered or selected pin
+        if (isSel || isHov) {
+          const label = b.name.length > 26 ? `${b.name.slice(0, 25)}…` : b.name;
+          ctx.font = '700 12px Georgia, "Times New Roman", serif';
+          const tw = ctx.measureText(label).width;
+          const bx = THREE.MathUtils.clamp(sx - tw / 2 - 8, 8, w - tw - 24);
+          const by = Math.max(8, hy - r - 28);
+          ctx.fillStyle = "rgba(19, 27, 42, 0.92)";
+          ctx.strokeStyle = "rgba(212, 168, 79, 0.85)";
+          ctx.lineWidth = 1;
+          ctx.fillRect(bx, by, tw + 16, 22);
+          ctx.strokeRect(bx, by, tw + 16, 22);
+          ctx.fillStyle = "#fef6e4";
+          ctx.textBaseline = "middle";
+          ctx.fillText(label, bx + 8, by + 11);
+        }
+      }
+    };
+
+    fitToPins(pinnedBusinesses);
+    draw();
+
+    const ro = new ResizeObserver(() => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(draw);
+    });
+    ro.observe(canvas);
+
+    apiRef.current = {
+      focusArea: () => {
+        fitToPins(pinnedBusinesses);
+        draw();
+      },
+      focusGlobal: () => {
+        const w = Math.max(canvas.clientWidth, 1);
+        const h = Math.max(canvas.clientHeight, 1);
+        viewRef.current = { cx: TEX_W * 0.5, cy: TEX_H * 0.5, zoom: Math.max(w / TEX_W, h / TEX_H) };
+        draw();
+      },
+      focusPin: (b) => {
+        onSelect(b);
+        const v = viewRef.current;
+        v.cx = lonToX(b._pinLon);
+        v.cy = latToY(b._pinLat);
+        v.zoom = Math.max(v.zoom, 8);
+        draw();
+      },
+      zoomBy: (factor) => {
+        viewRef.current.zoom /= factor;
+        draw();
+      },
+    };
+
+    const pickPin = (clientX, clientY) => {
+      const rect = canvas.getBoundingClientRect();
+      const mx = clientX - rect.left;
+      const my = clientY - rect.top;
+      const v = viewRef.current;
+      let best = null;
+      let bestD = 18;
+      for (const b of pinnedBusinesses) {
+        const sx = rect.width / 2 + (lonToX(b._pinLon) - v.cx) * v.zoom;
+        const sy = rect.height / 2 + (latToY(b._pinLat) - v.cy) * v.zoom - 10;
+        const d = Math.hypot(mx - sx, my - sy);
+        if (d < bestD) {
+          bestD = d;
+          best = b;
+        }
+      }
+      return best;
+    };
+
+    const onDown = (e) => {
+      dragRef.current = { active: true, lastX: e.clientX, lastY: e.clientY, moved: false };
+      canvas.setPointerCapture?.(e.pointerId);
+    };
+    const onMove = (e) => {
+      if (dragRef.current.active) {
+        const dx = e.clientX - dragRef.current.lastX;
+        const dy = e.clientY - dragRef.current.lastY;
+        if (Math.hypot(dx, dy) > 3) dragRef.current.moved = true;
+        viewRef.current.cx -= dx / viewRef.current.zoom;
+        viewRef.current.cy -= dy / viewRef.current.zoom;
+        dragRef.current.lastX = e.clientX;
+        dragRef.current.lastY = e.clientY;
+        draw();
+      } else {
+        const hit = pickPin(e.clientX, e.clientY);
+        canvas.style.cursor = hit ? "pointer" : "grab";
+        setHoverId(hit?.id || null);
+        draw();
+      }
+    };
+    const onUp = (e) => {
+      const wasDrag = dragRef.current.moved;
+      dragRef.current.active = false;
+      if (!wasDrag) {
+        const hit = pickPin(e.clientX, e.clientY);
+        if (hit) {
+          onSelect(hit);
+          draw();
+        }
+      }
+    };
+    const onWheel = (e) => {
+      e.preventDefault();
+      viewRef.current.zoom *= e.deltaY < 0 ? 1.18 : 0.85;
+      draw();
+    };
+
+    canvas.addEventListener("pointerdown", onDown);
+    canvas.addEventListener("pointermove", onMove);
+    canvas.addEventListener("pointerup", onUp);
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+
+    return () => {
+      cancelAnimationFrame(raf);
+      ro.disconnect();
+      canvas.removeEventListener("pointerdown", onDown);
+      canvas.removeEventListener("pointermove", onMove);
+      canvas.removeEventListener("pointerup", onUp);
+      canvas.removeEventListener("wheel", onWheel);
+    };
+  }, [pinnedBusinesses, selected?.id, hoverId]);
+
+  return <canvas ref={canvasRef} className="vintage-2d-canvas" />;
 }
 
 export default function GlobeMapView({
@@ -82,9 +341,9 @@ export default function GlobeMapView({
 }) {
   const mountRef = useRef(null);
   const labelRef = useRef(null);
+  const [mode, setMode] = useState("3d");
   const [selected, setSelected] = useState(null);
   const [hovered, setHovered] = useState(null);
-  // Gentle organic rotation on by default; pauses cleanly when the user interacts or inspects a pin
   const [autoSpin, setAutoSpin] = useState(true);
 
   const pinnedBusinesses = useMemo(() => {
@@ -100,7 +359,7 @@ export default function GlobeMapView({
       counts.set(key, seen + 1);
       if (seen === 0) return { ...b, _pinLat: lat, _pinLon: lon };
       const angle = seen * 2.39996;
-      const offset = 0.0018 * Math.sqrt(seen);
+      const offset = 0.0022 * Math.sqrt(seen);
       return {
         ...b,
         _pinLat: lat + Math.sin(angle) * offset,
@@ -133,7 +392,7 @@ export default function GlobeMapView({
         distance: BASE_AREA_DISTANCE,
       };
     }
-    return { lat: 39.5, lon: -98.35, label: "World View", distance: BASE_GLOBAL_DISTANCE };
+    return { lat: 20, lon: 0, label: "World Atlas", distance: BASE_GLOBAL_DISTANCE };
   }, [lastJob, pinnedBusinesses]);
 
   const dataRef = useRef({
@@ -154,6 +413,7 @@ export default function GlobeMapView({
   });
 
   useEffect(() => {
+    if (mode !== "3d") return undefined;
     const container = mountRef.current;
     if (!container) return undefined;
 
@@ -162,16 +422,15 @@ export default function GlobeMapView({
 
     const scene = new THREE.Scene();
 
-    const width = Math.max(container.clientWidth, 280);
-    const height = Math.max(container.clientHeight, 280);
+    const width = Math.max(container.clientWidth, 240);
+    const height = Math.max(container.clientHeight, 240);
     let currentFit = getAspectFit(width / height);
 
     const camera = new THREE.PerspectiveCamera(38, width / height, 0.05, 120);
-    // Start slightly pulled back and rotated for a graceful living fly-in
     latLonToVec3(
-      areaCenter.lat + 14,
-      areaCenter.lon - 65,
-      BASE_GLOBAL_DISTANCE * currentFit * 1.08,
+      areaCenter.lat + 12,
+      areaCenter.lon - 58,
+      BASE_GLOBAL_DISTANCE * currentFit * 1.06,
       camera.position
     );
 
@@ -182,7 +441,7 @@ export default function GlobeMapView({
     });
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.14;
+    renderer.toneMappingExposure = 1.12;
     renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(width, height);
     renderer.setClearColor(0x030714, 0);
@@ -197,21 +456,17 @@ export default function GlobeMapView({
     scene.environment = envTex;
     pmrem.dispose();
 
-    // Sculpted cinematic lighting rig (gently animated sun sweep for living 3D curvature)
-    const hemi = new THREE.HemisphereLight(0xdbeafe, 0x0b1630, 1.05);
+    // Warm antique gallery lighting balanced with subtle royal-blue studio rim
+    const hemi = new THREE.HemisphereLight(0xfff4d9, 0x0c1e3e, 1.15);
     scene.add(hemi);
 
-    const keyLight = new THREE.DirectionalLight(0xf8fbff, 2.05);
-    keyLight.position.set(5.5, 3.8, 5.2);
+    const keyLight = new THREE.DirectionalLight(0xfff2d1, 2.05);
+    keyLight.position.set(5.2, 4.0, 5.4);
     scene.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight(0x38bdf8, 1.25);
-    rimLight.position.set(-5.2, 2.4, -4.6);
+    const rimLight = new THREE.DirectionalLight(0x60a5fa, 1.15);
+    rimLight.position.set(-5.0, 2.0, -4.6);
     scene.add(rimLight);
-
-    const bounceLight = new THREE.PointLight(0x2563eb, 2.1, 18);
-    bounceLight.position.set(2.0, -3.5, 4.0);
-    scene.add(bounceLight);
 
     const maxAniso = renderer.capabilities.getMaxAnisotropy?.() || 4;
     const { colorCanvas, roughCanvas, bumpCanvas, cloudCanvas } = createEarthTextures();
@@ -235,28 +490,26 @@ export default function GlobeMapView({
     const globeGroup = new THREE.Group();
     scene.add(globeGroup);
 
-    // Tactile sculpted Earth sphere with crisp borders & liquid ocean specular sweep
+    // Sculpted 1900s antique parchment & Prussian-blue Earth sphere
     const earthGeo = new THREE.SphereGeometry(GLOBE_RADIUS, 96, 68);
     const earthMat = new THREE.MeshPhysicalMaterial({
       map: colorTex,
       roughnessMap: roughTex,
       bumpMap: bumpTex,
-      bumpScale: 0.026,
+      bumpScale: 0.025,
       roughness: 0.72,
-      metalness: 0.12,
-      clearcoat: isSoftwareGl ? 0 : 0.28,
-      clearcoatRoughness: 0.42,
-      emissive: new THREE.Color(0x0b2254),
-      emissiveIntensity: 0.22,
+      metalness: 0.06,
+      clearcoat: isSoftwareGl ? 0 : 0.22,
+      clearcoatRoughness: 0.48,
     });
     globeGroup.add(new THREE.Mesh(earthGeo, earthMat));
 
-    // Delicate, slow-drifting wispy clouds (ultra-light so borders and pins stay 100% crisp)
-    const cloudGeo = new THREE.SphereGeometry(GLOBE_RADIUS * 1.011, 64, 48);
+    // Delicate slow-drifting antique ivory cloud wisps (very subtle so artwork & pins stay crisp)
+    const cloudGeo = new THREE.SphereGeometry(GLOBE_RADIUS * 1.01, 64, 48);
     const cloudMat = new THREE.MeshStandardMaterial({
       map: cloudTex,
       transparent: true,
-      opacity: 0.24,
+      opacity: 0.16,
       depthWrite: false,
       roughness: 1.0,
       metalness: 0.0,
@@ -264,59 +517,35 @@ export default function GlobeMapView({
     const cloudMesh = new THREE.Mesh(cloudGeo, cloudMat);
     globeGroup.add(cloudMesh);
 
-    // Living animated atmospheric Fresnel glow + gentle breathing polar aurora shimmer
-    const atmosGeo = new THREE.SphereGeometry(GLOBE_RADIUS * 1.055, 64, 48);
-    const atmosMat = new THREE.ShaderMaterial({
-      uniforms: {
-        uTime: { value: 0 },
-        uColorBlue: { value: new THREE.Color(0x2563eb) },
-        uColorCyan: { value: new THREE.Color(0x38bdf8) },
-        uColorIndigo: { value: new THREE.Color(0x6366f1) },
-      },
-      vertexShader: `
-        varying vec3 vNormal;
-        varying vec3 vViewDir;
-        varying vec3 vLocalPos;
-        void main() {
-          vLocalPos = normalize(position);
-          vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
-          vNormal = normalize(normalMatrix * normal);
-          vViewDir = normalize(-mvPos.xyz);
-          gl_Position = projectionMatrix * mvPos;
-        }
-      `,
-      fragmentShader: `
-        uniform float uTime;
-        uniform vec3 uColorBlue;
-        uniform vec3 uColorCyan;
-        uniform vec3 uColorIndigo;
-        varying vec3 vNormal;
-        varying vec3 vViewDir;
-        varying vec3 vLocalPos;
-        void main() {
-          float rim = pow(max(0.0, 1.0 - max(0.0, dot(vNormal, vViewDir))), 2.95);
-          float polar = smoothstep(0.56, 0.94, abs(vLocalPos.y));
-          float shimmer = 0.5 + 0.5 * sin(vLocalPos.x * 6.5 + uTime * 0.75) * cos(vLocalPos.z * 6.0 - uTime * 0.55);
-          float aurora = polar * smoothstep(0.28, 0.92, shimmer);
-          vec3 col = mix(uColorBlue, uColorCyan, clamp(rim * 0.95 + aurora * 0.55, 0.0, 1.0));
-          col = mix(col, uColorIndigo, polar * 0.3 * (1.0 - shimmer));
-          float alpha = rim * 0.56 + aurora * 0.22;
-          gl_FragColor = vec4(col * 1.18, clamp(alpha, 0.0, 0.85));
-        }
-      `,
-      transparent: true,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
+    // Iconic 1900s brushed antique brass meridian cradle arc framing the rotating globe
+    const brassRingGeo = new THREE.TorusGeometry(GLOBE_RADIUS * 1.085, 0.016, 16, 128);
+    const brassRingMat = new THREE.MeshStandardMaterial({
+      color: 0xc99c43,
+      metalness: 0.88,
+      roughness: 0.28,
+      emissive: new THREE.Color(0x3a2608),
+      emissiveIntensity: 0.22,
     });
-    const atmosMesh = new THREE.Mesh(atmosGeo, atmosMat);
-    atmosMesh.renderOrder = 2;
-    globeGroup.add(atmosMesh);
+    const brassRing = new THREE.Mesh(brassRingGeo, brassRingMat);
+    brassRing.rotation.y = Math.PI * 0.15;
+    scene.add(brassRing);
 
-    // Subtle soft royal-blue outer atmospheric halo behind Earth
-    const haloGeo = new THREE.SphereGeometry(GLOBE_RADIUS * 1.18, 48, 36);
+    // Fine engraved antique brass equatorial vernier accent ring
+    const eqRingGeo = new THREE.TorusGeometry(GLOBE_RADIUS * 1.085, 0.0055, 10, 128);
+    const eqRingMat = new THREE.MeshStandardMaterial({
+      color: 0xe3c072,
+      metalness: 0.85,
+      roughness: 0.3,
+    });
+    const eqRing = new THREE.Mesh(eqRingGeo, eqRingMat);
+    eqRing.rotation.x = Math.PI / 2;
+    scene.add(eqRing);
+
+    // Soft warm-gold & royal-blue atmospheric halo behind the brass globe
+    const haloGeo = new THREE.SphereGeometry(GLOBE_RADIUS * 1.19, 48, 36);
     const haloMat = new THREE.ShaderMaterial({
       uniforms: {
-        uColor: { value: new THREE.Color(0x1d4ed8) },
+        uColor: { value: new THREE.Color(0x2563eb) },
       },
       vertexShader: `
         varying vec3 vNormal;
@@ -333,8 +562,8 @@ export default function GlobeMapView({
         varying vec3 vNormal;
         varying vec3 vViewDir;
         void main() {
-          float rim = pow(max(0.0, dot(vNormal, vViewDir)), 3.4);
-          gl_FragColor = vec4(uColor * 1.35, rim * 0.42);
+          float rim = pow(max(0.0, dot(vNormal, vViewDir)), 3.3);
+          gl_FragColor = vec4(uColor * 1.25, rim * 0.38);
         }
       `,
       side: THREE.BackSide,
@@ -342,12 +571,10 @@ export default function GlobeMapView({
       depthWrite: false,
       blending: THREE.AdditiveBlending,
     });
-    const haloMesh = new THREE.Mesh(haloGeo, haloMat);
-    haloMesh.renderOrder = 1;
-    globeGroup.add(haloMesh);
+    globeGroup.add(new THREE.Mesh(haloGeo, haloMat));
 
-    // Calm slowly twinkling deep-space starfield
-    const starCount = 320;
+    // Gentle deep-space starfield
+    const starCount = 260;
     const starPositions = new Float32Array(starCount * 3);
     for (let i = 0; i < starCount; i++) {
       const r = 11 + Math.random() * 14;
@@ -361,52 +588,52 @@ export default function GlobeMapView({
     const starGeo = new THREE.BufferGeometry();
     starGeo.setAttribute("position", new THREE.BufferAttribute(starPositions, 3));
     const starMat = new THREE.PointsMaterial({
-      size: 0.038,
-      color: 0xdbeafe,
+      size: 0.036,
+      color: 0xf4e8cc,
       transparent: true,
-      opacity: 0.56,
+      opacity: 0.45,
       depthWrite: false,
     });
     const stars = new THREE.Points(starGeo, starMat);
     scene.add(stars);
 
-    // Animated expanding ripple ring under the selected pin
-    const selRingGeo = new THREE.RingGeometry(0.015, 0.024, 32);
+    // Expanding gold pulse ripple under the selected pin
+    const selRingGeo = new THREE.RingGeometry(0.022, 0.036, 32);
     const selRingMat = new THREE.MeshBasicMaterial({
       color: 0xfbbf24,
       side: THREE.DoubleSide,
       transparent: true,
-      opacity: 0.9,
+      opacity: 0.95,
       depthWrite: false,
     });
     const selRing = new THREE.Mesh(selRingGeo, selRingMat);
     selRing.visible = false;
     globeGroup.add(selRing);
 
-    // Clean, tactile 3D map pins (flush contact pad + metallic stem + glossy sphere crown)
-    const pinBaseGeo = new THREE.CircleGeometry(0.0085, 20);
+    // BOLD, UNMISTAKABLE 1900s enamel & brass map push-pins
+    const pinBaseGeo = new THREE.CircleGeometry(0.015, 20);
     pinBaseGeo.rotateX(-Math.PI / 2);
-    const pinStemGeo = new THREE.CylinderGeometry(0.0014, 0.0024, 0.044, 10);
-    const pinHeadGeo = new THREE.SphereGeometry(0.0115, 16, 12);
+    const pinStemGeo = new THREE.CylinderGeometry(0.0028, 0.0044, 0.088, 10);
+    const pinHeadGeo = new THREE.SphereGeometry(0.024, 18, 14);
 
     const pinBaseMat = new THREE.MeshBasicMaterial({
-      color: 0x0f172a,
+      color: 0x1a120a,
       side: THREE.DoubleSide,
       transparent: true,
-      opacity: 0.85,
+      opacity: 0.72,
       depthWrite: false,
     });
     const pinStemMat = new THREE.MeshStandardMaterial({
-      color: 0xe2e8f0,
-      metalness: 0.85,
+      color: 0xe6bf6e, // Vintage brass needle
+      metalness: 0.88,
       roughness: 0.24,
     });
     const pinHeadMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
-      roughness: 0.22,
-      metalness: 0.18,
-      emissive: new THREE.Color(0x1e3a8a),
-      emissiveIntensity: 0.18,
+      roughness: 0.18,
+      metalness: 0.12,
+      emissive: new THREE.Color(0x2a1b0e),
+      emissiveIntensity: 0.2,
     });
 
     const MAX_PINS = 500;
@@ -426,17 +653,17 @@ export default function GlobeMapView({
       baseMesh.count = count;
       stemMesh.count = count;
       headMesh.count = count;
-      const stemHeight = 0.044 * pinScale;
+      const stemHeight = 0.088 * pinScale;
 
       for (let i = 0; i < count; i++) {
         const b = items[i];
         const isSel = selectedId && b.id === selectedId;
         const isHov = hoveredId && b.id === hoveredId;
-        const emphasis = isSel ? 1.48 : isHov ? 1.28 : 1.0;
+        const emphasis = isSel ? 1.45 : isHov ? 1.24 : 1.0;
         const pScale = pinScale * emphasis;
         const sHeight = stemHeight * emphasis;
 
-        latLonToVec3(b._pinLat, b._pinLon, GLOBE_RADIUS + 0.002, _vecA);
+        latLonToVec3(b._pinLat, b._pinLon, GLOBE_RADIUS + 0.0025, _vecA);
         _vecB.copy(_vecA).normalize();
         _quat.setFromUnitVectors(_vecUp, _vecB);
 
@@ -444,24 +671,21 @@ export default function GlobeMapView({
         _mat.compose(_vecA, _quat, _scale);
         baseMesh.setMatrixAt(i, _mat);
 
-        _vecA.copy(_vecB).multiplyScalar(GLOBE_RADIUS + sHeight * 0.5 + 0.002);
+        _vecA.copy(_vecB).multiplyScalar(GLOBE_RADIUS + sHeight * 0.5 + 0.0025);
         _scale.set(pScale, pScale, pScale);
         _mat.compose(_vecA, _quat, _scale);
         stemMesh.setMatrixAt(i, _mat);
 
         const isHigh = Number(b.opportunity_score) >= 75;
-        const isNoSite = b.website_status === "no_website";
-        const headFactor = (isHigh ? 1.15 : 1.0) * pScale;
-        _vecA.copy(_vecB).multiplyScalar(GLOBE_RADIUS + sHeight + 0.006 * pScale);
+        const headFactor = (isHigh ? 1.16 : 1.0) * pScale;
+        _vecA.copy(_vecB).multiplyScalar(GLOBE_RADIUS + sHeight + 0.012 * pScale);
         _scale.set(headFactor, headFactor, headFactor);
         _mat.compose(_vecA, _quat, _scale);
         headMesh.setMatrixAt(i, _mat);
 
         if (isSel) _color.setHex(0xfef08a);
-        else if (isHov) _color.setHex(0xffffff);
-        else if (isHigh) _color.setHex(0xf59e0b);
-        else if (isNoSite) _color.setHex(0x38bdf8);
-        else _color.setHex(0xbfdbfe);
+        else if (isHov) _color.setHex(0xfffbeb);
+        else _color.setHex(pinInt(b));
         headMesh.setColorAt(i, _color);
       }
 
@@ -483,8 +707,8 @@ export default function GlobeMapView({
 
     function updateDistanceLimits() {
       currentFit = getAspectFit(camera.aspect);
-      controls.minDistance = 1.78;
-      controls.maxDistance = Math.max(6.8, BASE_GLOBAL_DISTANCE * currentFit * 1.45);
+      controls.minDistance = 1.92;
+      controls.maxDistance = Math.max(7.2, BASE_GLOBAL_DISTANCE * currentFit * 1.45);
     }
     updateDistanceLimits();
 
@@ -522,13 +746,12 @@ export default function GlobeMapView({
       };
     };
 
-    // Graceful sweeping fly-in on arrival
     startCameraTransition(
       areaCenter.lat,
       areaCenter.lon,
       areaCenter.distance || BASE_AREA_DISTANCE,
-      -0.48,
-      1.75
+      -0.42,
+      1.6
     );
 
     controls.addEventListener("start", () => {
@@ -541,7 +764,7 @@ export default function GlobeMapView({
       focusArea: () => {
         setAutoSpin(false);
         const c = dataRef.current.areaCenter;
-        startCameraTransition(c.lat, c.lon, c.distance || BASE_AREA_DISTANCE, -0.22, 1.25);
+        startCameraTransition(c.lat, c.lon, c.distance || BASE_AREA_DISTANCE, -0.2, 1.2);
       },
       focusGlobal: () => {
         const c = dataRef.current.areaCenter;
@@ -549,14 +772,14 @@ export default function GlobeMapView({
           Math.max(-35, Math.min(45, c.lat * 0.4 + 10)),
           c.lon,
           BASE_GLOBAL_DISTANCE,
-          0.18,
-          1.25
+          0.16,
+          1.2
         );
       },
       focusPin: (b) => {
         setAutoSpin(false);
         setSelected(b);
-        startCameraTransition(b._pinLat, b._pinLon, BASE_PIN_DISTANCE, 0, 1.0);
+        startCameraTransition(b._pinLat, b._pinLon, BASE_PIN_DISTANCE, 0, 0.95);
       },
       zoomBy: (factor) => {
         transition = null;
@@ -595,13 +818,11 @@ export default function GlobeMapView({
       downX = e.clientX;
       downY = e.clientY;
     };
-
     const onPointerUp = (e) => {
       if (Math.hypot(e.clientX - downX, e.clientY - downY) > 6) return;
       const biz = pickPin(e.clientX, e.clientY);
       if (biz) controlsApiRef.current.focusPin(biz);
     };
-
     const onPointerMove = (e) => {
       const now = performance.now();
       if (now - lastHoverTime < 45) return;
@@ -619,8 +840,8 @@ export default function GlobeMapView({
 
     const resizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) {
-        const w = Math.max(entry.contentRect.width, 280);
-        const h = Math.max(entry.contentRect.height, 280);
+        const w = Math.max(entry.contentRect.width, 240);
+        const h = Math.max(entry.contentRect.height, 240);
         camera.aspect = w / h;
         camera.updateProjectionMatrix();
         renderer.setSize(w, h);
@@ -641,7 +862,7 @@ export default function GlobeMapView({
         el.style.opacity = "0";
         return;
       }
-      latLonToVec3(active._pinLat, active._pinLon, GLOBE_RADIUS + 0.062 * currentPinScale, _vecProj);
+      latLonToVec3(active._pinLat, active._pinLon, GLOBE_RADIUS + 0.115 * currentPinScale, _vecProj);
       _vecA.copy(_vecProj).normalize();
       _vecB.copy(camera.position).normalize();
       if (_vecB.dot(_vecA) < 0.16) {
@@ -651,10 +872,10 @@ export default function GlobeMapView({
       _vecProj.project(camera);
       const x = (_vecProj.x * 0.5 + 0.5) * container.clientWidth;
       const y = (-_vecProj.y * 0.5 + 0.5) * container.clientHeight;
-      const clampedX = THREE.MathUtils.clamp(x, 80, container.clientWidth - 80);
-      const clampedY = THREE.MathUtils.clamp(y, 56, container.clientHeight - 96);
+      const clampedX = THREE.MathUtils.clamp(x, 76, container.clientWidth - 76);
+      const clampedY = THREE.MathUtils.clamp(y, 44, container.clientHeight - 24);
       el.style.opacity = "1";
-      el.style.transform = `translate(-50%, -118%) translate3d(${clampedX.toFixed(1)}px, ${clampedY.toFixed(1)}px, 0)`;
+      el.style.transform = `translate(-50%, -115%) translate3d(${clampedX.toFixed(1)}px, ${clampedY.toFixed(1)}px, 0)`;
     }
 
     function tick() {
@@ -664,17 +885,11 @@ export default function GlobeMapView({
       lastTime = now;
       const elapsedSec = now * 0.001;
 
-      // Living atmospheric aurora & slow cloud drift
-      atmosMat.uniforms.uTime.value = elapsedSec;
-      cloudMesh.rotation.y += dt * 0.014;
-      stars.rotation.y += dt * 0.004;
-
-      // Gentle breathing sunlight sweep across oceans
-      keyLight.position.x = 5.5 + Math.sin(elapsedSec * 0.22) * 0.9;
-      keyLight.position.y = 3.6 + Math.cos(elapsedSec * 0.18) * 0.5;
-
-      // Gentle star twinkle
-      starMat.opacity = 0.48 + 0.12 * Math.sin(elapsedSec * 0.9);
+      cloudMesh.rotation.y += dt * 0.012;
+      stars.rotation.y += dt * 0.003;
+      keyLight.position.x = 5.2 + Math.sin(elapsedSec * 0.2) * 0.85;
+      keyLight.position.y = 3.8 + Math.cos(elapsedSec * 0.16) * 0.45;
+      starMat.opacity = 0.42 + 0.1 * Math.sin(elapsedSec * 0.85);
 
       if (transition) {
         transition.elapsed += dt;
@@ -700,7 +915,7 @@ export default function GlobeMapView({
           }
         }
         if (dataRef.current.autoSpin && !reducedMotion) {
-          const angle = dt * 0.06;
+          const angle = dt * 0.055;
           const x = camera.position.x;
           const z = camera.position.z;
           camera.position.x = x * Math.cos(angle) - z * Math.sin(angle);
@@ -708,9 +923,10 @@ export default function GlobeMapView({
         }
       }
 
-      const effectiveDist = camera.position.length() / Math.max(1, currentFit * 0.85);
-      const desiredPinScale = THREE.MathUtils.clamp((effectiveDist - 1.55) / 2.6, 0.24, 0.92);
-      if (Math.abs(desiredPinScale - currentPinScale) > 0.025) {
+      // Proportional screen-size pin scaling so pins stay bold & clearly visible on countries AND cities
+      const camDist = camera.position.length();
+      const desiredPinScale = THREE.MathUtils.clamp((camDist / Math.max(1, currentFit * 0.9)) * 0.24, 0.42, 1.32);
+      if (Math.abs(desiredPinScale - currentPinScale) > 0.03) {
         currentPinScale = desiredPinScale;
         rebuildPins(
           dataRef.current.pinnedBusinesses,
@@ -723,11 +939,11 @@ export default function GlobeMapView({
       const sel = dataRef.current.selected;
       if (sel) {
         selRing.visible = true;
-        latLonToVec3(sel._pinLat, sel._pinLon, GLOBE_RADIUS + 0.004, selRing.position);
+        latLonToVec3(sel._pinLat, sel._pinLon, GLOBE_RADIUS + 0.0045, selRing.position);
         _vecB.copy(selRing.position).normalize();
         selRing.quaternion.setFromUnitVectors(_vecZ, _vecB);
         const wave = (elapsedSec * 0.85) % 1;
-        const pulse = (0.85 + wave * 1.15) * Math.max(0.45, currentPinScale * 1.15);
+        const pulse = (0.85 + wave * 1.25) * Math.max(0.55, currentPinScale * 1.05);
         selRing.scale.set(pulse, pulse, pulse);
         selRingMat.opacity = (1 - wave) * 0.92;
       } else {
@@ -745,9 +961,7 @@ export default function GlobeMapView({
       }
     }
 
-    if (!isSoftwareGl) {
-      renderer.compile(scene, camera);
-    }
+    if (!isSoftwareGl) renderer.compile(scene, camera);
     tick();
 
     return () => {
@@ -763,8 +977,10 @@ export default function GlobeMapView({
       earthMat.dispose();
       cloudGeo.dispose();
       cloudMat.dispose();
-      atmosGeo.dispose();
-      atmosMat.dispose();
+      brassRingGeo.dispose();
+      brassRingMat.dispose();
+      eqRingGeo.dispose();
+      eqRingMat.dispose();
       haloGeo.dispose();
       haloMat.dispose();
       starGeo.dispose();
@@ -787,10 +1003,10 @@ export default function GlobeMapView({
         container.removeChild(renderer.domElement);
       }
     };
-  }, []);
+  }, [mode]);
 
   useEffect(() => {
-    controlsApiRef.current.syncSceneData(
+    controlsApiRef.current.syncSceneData?.(
       pinnedBusinesses,
       selected?.id || null,
       hovered?.id || null
@@ -803,75 +1019,97 @@ export default function GlobeMapView({
   const activeLabel = hovered || selected;
 
   return (
-    <section className="globe-page" aria-label="3D globe map view">
-      <div ref={mountRef} className="globe-canvas-mount" />
-
-      <div ref={labelRef} className="pin-float-label" style={{ opacity: 0 }}>
-        <strong>{activeLabel?.name}</strong>
-        {activeLabel?.city ? <span>{activeLabel.city}</span> : null}
-      </div>
-
-      <div className="globe-title-hud">
-        <h1>{areaCenter.label}</h1>
-        <p>
-          {pinnedBusinesses.length} pin{pinnedBusinesses.length === 1 ? "" : "s"}
-          {activeCategoryLabel ? ` · ${activeCategoryLabel}` : ""}
-        </p>
+    <section className="globe-page" aria-label="Vintage atlas map view">
+      {/* Band 1: Compact non-overlapping top header */}
+      <header className="globe-top-strip">
+        <div className="globe-title-block">
+          <h1>{areaCenter.label}</h1>
+          <p>
+            {pinnedBusinesses.length} pin{pinnedBusinesses.length === 1 ? "" : "s"}
+            {activeCategoryLabel ? ` · ${activeCategoryLabel}` : ""}
+          </p>
+        </div>
         <div className="globe-legend" aria-label="Pin colors">
           <span><i className="dot dot-gold" />Priority</span>
-          <span><i className="dot dot-cyan" />No site</span>
-          <span><i className="dot dot-ice" />Other</span>
+          <span><i className="dot dot-crimson" />No site</span>
+          <span><i className="dot dot-sapphire" />Other</span>
         </div>
+      </header>
+
+      {/* Band 2: Dedicated full-fit canvas stage (never overlapped by header or dock) */}
+      <div className="globe-stage">
+        {mode === "3d" ? (
+          <>
+            <div ref={mountRef} className="globe-canvas-mount" />
+            <div ref={labelRef} className="pin-float-label" style={{ opacity: 0 }}>
+              <strong>{activeLabel?.name}</strong>
+              {activeLabel?.city ? <span>{activeLabel.city}</span> : null}
+            </div>
+          </>
+        ) : (
+          <VintageMap2D
+            pinnedBusinesses={pinnedBusinesses}
+            selected={selected}
+            onSelect={setSelected}
+            apiRef={controlsApiRef}
+          />
+        )}
+
+        {selected && (
+          <aside className="pin-card" aria-label="Selected business pin">
+            <div className="pin-card-head">
+              <h3>{selected.name}</h3>
+              <button
+                type="button"
+                className="secondary pin-card-close"
+                onClick={() => setSelected(null)}
+                aria-label="Close pin details"
+              >
+                ×
+              </button>
+            </div>
+            <p className="pin-card-address">
+              {[selected.address, selected.city, selected.region, selected.country]
+                .filter(Boolean)
+                .join(", ") || "Address unavailable"}
+            </p>
+            <p className="pin-card-meta">
+              {Number(selected.latitude).toFixed(4)}, {Number(selected.longitude).toFixed(4)}
+              {selected.distance_miles != null && selected.search_distance_origin
+                ? ` · ${selected.distance_miles} mi from ${selected.search_distance_origin}`
+                : ""}
+            </p>
+            {selected.phone && (
+              <a className="pin-card-phone" href={`tel:${selected.phone}`}>
+                {selected.phone}
+              </a>
+            )}
+          </aside>
+        )}
       </div>
 
-      {selected && (
-        <aside className="pin-card" aria-label="Selected business pin">
-          <div className="pin-card-head">
-            <h3>{selected.name}</h3>
-            <button
-              type="button"
-              className="secondary pin-card-close"
-              onClick={() => setSelected(null)}
-              aria-label="Close pin details"
-            >
-              ×
-            </button>
-          </div>
-          <p className="pin-card-address">
-            {[selected.address, selected.city, selected.region, selected.country]
-              .filter(Boolean)
-              .join(", ") || "Address unavailable"}
-          </p>
-          <p className="pin-card-meta">
-            {Number(selected.latitude).toFixed(4)}, {Number(selected.longitude).toFixed(4)}
-            {selected.distance_miles != null ? ` · ${selected.distance_miles} mi` : ""}
-          </p>
-          {selected.phone && (
-            <a className="pin-card-phone" href={`tel:${selected.phone}`}>
-              {selected.phone}
-            </a>
-          )}
-        </aside>
-      )}
-
-      <div className="globe-dock-wrap">
+      {/* Band 3: Compact non-overlapping bottom dock */}
+      <footer className="globe-dock-wrap">
         <div className="globe-dock">
           <div className="globe-dock-btns">
-            <button type="button" onClick={() => controlsApiRef.current.focusArea()}>
-              Area
-            </button>
             <button
               type="button"
-              className="secondary"
-              onClick={() => controlsApiRef.current.focusGlobal()}
+              className={mode === "3d" ? "" : "secondary"}
+              onClick={() => setMode((m) => (m === "3d" ? "2d" : "3d"))}
             >
-              Globe
+              {mode === "3d" ? "2D Map" : "3D Globe"}
+            </button>
+            <button type="button" className="secondary" onClick={() => controlsApiRef.current.focusArea()}>
+              Area
+            </button>
+            <button type="button" className="secondary" onClick={() => controlsApiRef.current.focusGlobal()}>
+              World
             </button>
             <button
               type="button"
               className="secondary zoom-btn"
               aria-label="Zoom out"
-              onClick={() => controlsApiRef.current.zoomBy(1.3)}
+              onClick={() => controlsApiRef.current.zoomBy(1.32)}
             >
               −
             </button>
@@ -879,17 +1117,19 @@ export default function GlobeMapView({
               type="button"
               className="secondary zoom-btn"
               aria-label="Zoom in"
-              onClick={() => controlsApiRef.current.zoomBy(0.76)}
+              onClick={() => controlsApiRef.current.zoomBy(0.75)}
             >
               +
             </button>
-            <button
-              type="button"
-              className="secondary"
-              onClick={() => setAutoSpin((s) => !s)}
-            >
-              {autoSpin ? "Stop" : "Spin"}
-            </button>
+            {mode === "3d" && (
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => setAutoSpin((s) => !s)}
+              >
+                {autoSpin ? "Stop" : "Spin"}
+              </button>
+            )}
           </div>
           {pinnedBusinesses.length > 0 && (
             <select
@@ -909,7 +1149,7 @@ export default function GlobeMapView({
             </select>
           )}
         </div>
-      </div>
+      </footer>
     </section>
   );
 }

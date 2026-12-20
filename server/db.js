@@ -59,10 +59,12 @@ export function queryBusinesses({
   website_status,
   normalizedQuery,
   min_score,
+  ids,
   limit = 50,
   offset = 0,
 } = {}) {
   let rows = [...businesses.values()];
+  if (ids instanceof Set) rows = rows.filter((b) => ids.has(b.id));
   if (country) rows = rows.filter((b) => b.country === country);
   if (category) rows = rows.filter((b) => b.category === category);
   if (activity_status) rows = rows.filter((b) => b.activity_status === activity_status);
@@ -82,8 +84,9 @@ export function queryBusinesses({
   return rows.slice(offset, offset + limit);
 }
 
-export function getAllBusinessesForExport({ category, country } = {}) {
+export function getAllBusinessesForExport({ category, country, ids } = {}) {
   let rows = [...businesses.values()];
+  if (ids instanceof Set) rows = rows.filter((b) => ids.has(b.id));
   if (category) rows = rows.filter((b) => b.category === category);
   if (country) rows = rows.filter((b) => b.country === country);
   rows.sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")));
@@ -93,6 +96,10 @@ export function getAllBusinessesForExport({ category, country } = {}) {
 export function saveJob(job) {
   discoveryJobs.set(job.id, job);
   return job;
+}
+
+export function getJobById(id) {
+  return discoveryJobs.get(id) || null;
 }
 
 export function listJobs(limit = 20) {
