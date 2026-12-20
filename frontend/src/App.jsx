@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 
-const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
+const DEFAULT_API = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
-async function api(path, options = {}) {
-  const response = await fetch(`${API}${path}`, {
+async function api(base, path, options = {}) {
+  const response = await fetch(`${base}${path}`, {
     headers: { "Content-Type": "application/json" },
     ...options,
   });
@@ -26,6 +26,8 @@ const STAT_LABELS = [
 ];
 
 export default function App() {
+  const [apiBase, setApiBase] = useState(() => localStorage.getItem("leadatlas_api") || DEFAULT_API);
+  const [apiDraft, setApiDraft] = useState(apiBase);
   const [stats, setStats] = useState(null);
   const [businesses, setBusinesses] = useState([]);
   const [categories, setCategories] = useState([]);
@@ -34,11 +36,12 @@ export default function App() {
   const [error, setError] = useState("");
 
   const refresh = useCallback(async () => {
+    setError("");
     try {
       const [s, list, cats] = await Promise.all([
-        api("/api/stats"),
-        api("/api/businesses?limit=100"),
-        api("/api/categories"),
+        api(apiBase, "/api/stats"),
+        api(apiBase, "/api/businesses?limit=100"),
+        api(apiBase, "/api/categories"),
       ]);
       setStats(s);
       setBusinesses(list.items);
@@ -46,20 +49,29 @@ export default function App() {
       setCategories(flat);
       setForm((f) => (f.category ? f : { ...f, category: flat[0] || "" }));
     } catch (err) {
-      setError(err.message);
+      setStats(null);
+      setBusinesses([]);
+      setError(`Cannot reach the API at ${apiBase}. ${err.message}`);
     }
-  }, []);
+  }, [apiBase]);
 
   useEffect(() => {
     refresh();
   }, [refresh]);
+
+  function saveApi(event) {
+    event.preventDefault();
+    const cleaned = apiDraft.trim().replace(/\/+$/, "");
+    localStorage.setItem("leadatlas_api", cleaned);
+    setApiBase(cleaned);
+  }
 
   async function runJob(event) {
     event.preventDefault();
     setError("");
     setMessage("Running discovery…");
     try {
-      const job = await api("/api/discovery/jobs", {
+      const job = await api(apiBase, "/api/discovery/jobs", {
         method: "POST",
         body: JSON.stringify({ ...form, limit: Number(form.limit) }),
       });
@@ -77,7 +89,7 @@ export default function App() {
   async function verify(id) {
     setError("");
     try {
-      await api(`/api/businesses/${id}/verify-website`, { method: "POST" });
+      await api(apiBase, `/api/businesses/${id}/verify-website`, { method: "POST" });
       refresh();
     } catch (err) {
       setError(err.message);
@@ -88,8 +100,22 @@ export default function App() {
     <main className="app">
       <header>
         <h1>LeadAtlas</h1>
-        <a className="button" href={`${API}/api/export?format=csv`}>Export CSV</a>
+        <a className="button" href={`${apiBase}/api/export?format=csv`}>Export CSV</a>
       </header>
+
+      <section className="panel">
+        <h2>Backend connection</h2>
+        <form onSubmit={saveApi} className="api-form">
+          <input
+            value={apiDraft}
+            onChange={(e) => setApiDraft(e.target.value)}
+            placeholder="https://your-api.onrender.com"
+          />
+          <button type="submit">Save</button>
+        </form>
+        <p className="hint">Currently using {apiBase}. Stored in this browser only.</p>
+        {error && <p className="error">{error}</p>}
+      </section>
 
       <section className="stats">
         {STAT_LABELS.map(([key, label]) => (
@@ -125,7 +151,6 @@ export default function App() {
           <button type="submit">Run job</button>
         </form>
         {message && <p className="status">{message}</p>}
-        {error && <p className="error">{error}</p>}
       </section>
 
       <section className="panel">

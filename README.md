@@ -56,8 +56,9 @@ backend/
       base.py          SourceAdapter contract and registry
       overpass.py      OpenStreetMap Overpass adapter
   tests/               pytest suite
-frontend/              React + Vite dashboard
-.github/workflows/     CI and GitHub Pages deployment
+frontend/              React + Vite dashboard (source; builds into docs/)
+.github/workflows/     CI
+docs/                  built dashboard served by GitHub Pages from main
 ```
 
 ## Setup
@@ -117,7 +118,8 @@ Activity statuses: `verified_active`, `likely_active`, `activity_uncertain`, `te
 ## Deployment
 
 - **Frontend**: GitHub Pages through `.github/workflows/deploy-frontend.yml`. Add `VITE_API_URL` as a repository variable. Enable Pages with the GitHub Actions source.
-- **Backend**: deploy to Render or any Python host with `uvicorn app.main:app --host 0.0.0.0 --port $PORT`. Set `DATABASE_URL` to PostgreSQL (for example, Supabase), `CONTACT_EMAIL`, and `CORS_ORIGINS` to the Pages URL. Never commit `.env`.
+- **Backend**: on Render, choose New → Blueprint and select this repo (`render.yaml` configures it). Enter `CONTACT_EMAIL` when prompted. Then paste the service URL into the dashboard's Backend connection box.
+- **Backend (other hosts)**: any Python host with `uvicorn app.main:app --host 0.0.0.0 --port $PORT`. Set `DATABASE_URL` to PostgreSQL (for example, Supabase), `CONTACT_EMAIL`, and `CORS_ORIGINS` to the Pages URL. Never commit `.env`.
 
 ## Data and licensing
 
