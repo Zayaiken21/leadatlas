@@ -60,6 +60,12 @@ def parse_elements(payload: dict, category: str) -> list[RawBusiness]:
     return records
 
 
+def _post_ipv4(url, data, headers, timeout):
+    # Force IPv4: Render has no IPv6 route, so Overpass's IPv6 address fails.
+    transport = httpx.HTTPTransport(local_address="0.0.0.0")
+    with httpx.Client(transport=transport, timeout=timeout, headers=headers) as client:
+        return client.post(url, data=data)
+
 class OverpassAdapter(SourceAdapter):
     name = "openstreetmap_overpass"
     attribution = ATTRIBUTION
@@ -84,7 +90,7 @@ class OverpassAdapter(SourceAdapter):
     def search(self, query: DiscoveryQuery) -> list[RawBusiness]:
         self.validate(query)
         try:
-            response = httpx.post(
+            response = _post_ipv4(
                 settings.overpass_url,
                 data={"data": self.build_query(query)},
                 headers={"User-Agent": settings.user_agent},

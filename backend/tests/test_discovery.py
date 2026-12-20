@@ -104,7 +104,7 @@ def test_overpass_network_error_is_retryable_source_error(monkeypatch):
     def boom(*args, **kwargs):
         raise httpx.ConnectError("offline")
 
-    monkeypatch.setattr(httpx, "post", boom)
+    monkeypatch.setattr("app.sources.overpass._post_ipv4", boom)
     with pytest.raises(SourceError) as info:
         OverpassAdapter().search(DiscoveryQuery(category="restaurants", area_name="Toronto"))
     assert info.value.retryable
