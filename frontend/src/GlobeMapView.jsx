@@ -3,6 +3,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { createEarthTextures, latToY, lonToX, TEX_H, TEX_W } from "./worldMapData.js";
+import StreetLocatorMap from "./StreetLocatorMap.jsx";
 
 const GLOBE_RADIUS = 1.65;
 const BASE_GLOBAL_DISTANCE = 5.05;
@@ -341,7 +342,7 @@ export default function GlobeMapView({
 }) {
   const mountRef = useRef(null);
   const labelRef = useRef(null);
-  const [mode, setMode] = useState("3d");
+  const [mode, setMode] = useState("street");
   const [selected, setSelected] = useState(null);
   const [hovered, setHovered] = useState(null);
   const [autoSpin, setAutoSpin] = useState(true);
@@ -1018,6 +1019,17 @@ export default function GlobeMapView({
 
   const activeLabel = hovered || selected;
 
+  if (mode === "street") {
+    return (
+      <StreetLocatorMap
+        businesses={businesses}
+        lastJob={lastJob}
+        activeCategoryLabel={activeCategoryLabel}
+        onOpenGlobe={() => setMode("3d")}
+      />
+    );
+  }
+
   return (
     <section className="globe-page" aria-label="Vintage atlas map view">
       {/* Band 1: Compact non-overlapping top header */}
@@ -1094,10 +1106,16 @@ export default function GlobeMapView({
           <div className="globe-dock-btns">
             <button
               type="button"
-              className={mode === "3d" ? "" : "secondary"}
+              onClick={() => setMode("street")}
+            >
+              Street Map
+            </button>
+            <button
+              type="button"
+              className="secondary"
               onClick={() => setMode((m) => (m === "3d" ? "2d" : "3d"))}
             >
-              {mode === "3d" ? "2D Map" : "3D Globe"}
+              {mode === "3d" ? "2D Atlas" : "3D Globe"}
             </button>
             <button type="button" className="secondary" onClick={() => controlsApiRef.current.focusArea()}>
               Area

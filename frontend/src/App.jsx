@@ -310,7 +310,7 @@ export default function App() {
             className={`nav-link${view === "map" ? " active" : ""}`}
             onClick={() => setView("map")}
           >
-            3D Map
+            Map
           </button>
         </nav>
 
@@ -440,7 +440,7 @@ export default function App() {
                   </button>
                 )}
                 <button type="button" className="secondary" onClick={() => setView("map")}>
-                  Open 3D map
+                  Open map
                 </button>
               </div>
             </div>
