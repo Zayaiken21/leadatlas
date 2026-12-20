@@ -1,8 +1,11 @@
-// OpenStreetMap discovery through geocoding (Nominatim/Photon) + public Overpass API mirrors.
+// OpenStreetMap discovery through geocoding (Nominatim/Photon/Open-Meteo) + public Overpass API mirrors.
 // ODbL, attribution required.
 
 import { settings } from "../config.js";
+import { haversineM } from "../matching.js";
 import { SourceError } from "./base.js";
+
+const METERS_PER_MILE = 1609.344;
 
 export const CATEGORY_TAGS = {
   restaurants: [["amenity", "restaurant"], ["amenity", "cafe"], ["amenity", "fast_food"]],
@@ -10,7 +13,7 @@ export const CATEGORY_TAGS = {
   plumbers: [["craft", "plumber"]],
   electricians: [["craft", "electrician"]],
   dentists: [["amenity", "dentist"]],
-  barbershops: [["shop", "barber"]],
+  barbershops: [["shop", "barber"], ["shop", "hairdresser"]],
   beauty_salons: [["shop", "beauty"]],
   gyms: [["leisure", "fitness_centre"]],
   hotels: [["tourism", "hotel"]],
@@ -37,28 +40,91 @@ export const EXPORTABLE = new Set([
   "longitude",
 ]);
 
-export function parseElements(payload, category) {
+function normalizePhoneKey(raw) {
+  let digits = String(raw || "").replace(/\D/g, "");
+  if (digits.length === 11 && digits.startsWith("1")) digits = digits.slice(1);
+  return digits;
+}
+
+export function extractOsmPhones(tags = {}) {
+  const fields = [
+    tags.phone,
+    tags["contact:phone"],
+    tags.mobile,
+    tags["contact:mobile"],
+    tags["phone:mobile"],
+    tags["contact:whatsapp"],
+  ];
+  const seen = new Set();
+  const phones = [];
+  for (const field of fields) {
+    if (!field) continue;
+    for (const part of String(field).split(/[;|,]/)) {
+      const cleaned = part.trim().replace(/\s+/g, " ");
+      const key = normalizePhoneKey(cleaned);
+      if (key.length < 7 || key.length > 15 || seen.has(key)) continue;
+      seen.add(key);
+      phones.push(cleaned);
+    }
+  }
+  return phones;
+}
+
+function roundMiles(meters) {
+  if (!Number.isFinite(meters) || meters < 0) return null;
+  return Math.round((meters / METERS_PER_MILE) * 10) / 10;
+}
+
+export function parseElements(payload, category, areaMeta = null) {
   const records = [];
+  const hasCenter =
+    Number.isFinite(areaMeta?.centerLat) && Number.isFinite(areaMeta?.centerLon);
+
   for (const element of payload?.elements || []) {
     const tags = element.tags || {};
     const name = String(tags.name || "").trim();
     if (!name) continue;
     const center = element.center || {};
+    const lat = element.lat ?? center.lat ?? null;
+    const lon = element.lon ?? center.lon ?? null;
     const street = [tags["addr:housenumber"], tags["addr:street"]].filter(Boolean).join(" ");
     const address = [street, tags["addr:postcode"]].filter(Boolean).join(", ");
+    const phones = extractOsmPhones(tags);
+    const city =
+      tags["addr:city"] ||
+      tags["addr:town"] ||
+      tags["addr:village"] ||
+      tags["addr:hamlet"] ||
+      tags["addr:borough"] ||
+      tags["addr:suburb"] ||
+      tags["is_in:city"] ||
+      areaMeta?.city ||
+      areaMeta?.name ||
+      "";
+    const region =
+      tags["addr:state"] || tags["addr:province"] || areaMeta?.state || "";
+    const country = tags["addr:country"] || areaMeta?.country || "";
+    const distanceMiles =
+      hasCenter && Number.isFinite(Number(lat)) && Number.isFinite(Number(lon))
+        ? roundMiles(haversineM(areaMeta.centerLat, areaMeta.centerLon, Number(lat), Number(lon)))
+        : null;
+
     records.push({
       source_id: `${element.type || "node"}/${element.id}`,
       name,
       category,
-      country: tags["addr:country"] || "",
-      region: tags["addr:state"] || "",
-      city: tags["addr:city"] || "",
+      country,
+      region,
+      city,
       address,
-      phone: tags.phone || tags["contact:phone"] || null,
+      phone: phones[0] || null,
+      phones,
+      phone_sources: phones.length > 0 ? ["openstreetmap"] : [],
       email: tags.email || tags["contact:email"] || null,
       website: tags.website || tags["contact:website"] || null,
-      latitude: element.lat ?? center.lat ?? null,
-      longitude: element.lon ?? center.lon ?? null,
+      latitude: lat !== null ? Number(lat) : null,
+      longitude: lon !== null ? Number(lon) : null,
+      distance_miles: distanceMiles,
       has_online_booking:
         ["yes", "only", "required"].includes(tags.reservation) || tags.booking === "yes",
     });
@@ -92,7 +158,13 @@ function extractOverpassError(text) {
   if (match) return match[1].replace(/\s+/g, " ").trim().slice(0, 160);
   const remark = String(text || "").match(/"remark"\s*:\s*"([^"]+)"/);
   if (remark) return remark[1].slice(0, 160);
-  return String(text || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 120) || "empty response";
+  return (
+    String(text || "")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 120) || "empty response"
+  );
 }
 
 const AREA_ALIASES = new Map([
@@ -136,6 +208,28 @@ function parseBbox(raw) {
   return nums; // [south, north, west, east]
 }
 
+function buildBboxMeta(south, north, west, east, extra = {}) {
+  const centerLat = (south + north) / 2;
+  const centerLon = (west + east) / 2;
+  const heightM = haversineM(south, centerLon, north, centerLon);
+  const widthM = haversineM(centerLat, west, centerLat, east);
+  const heightMi = roundMiles(heightM);
+  const widthMi = roundMiles(widthM);
+  const radiusMi = roundMiles(Math.hypot(heightM, widthM) / 2);
+  return {
+    type: "bbox",
+    south,
+    north,
+    west,
+    east,
+    centerLat,
+    centerLon,
+    searchRadiusMiles: radiusMi,
+    searchAreaLabel: `${widthMi} × ${heightMi} mi (${radiusMi} mi radius)`,
+    ...extra,
+  };
+}
+
 async function resolveArea(areaName) {
   const canonical = normalizeAreaInput(areaName);
   const headers = {
@@ -144,20 +238,40 @@ async function resolveArea(areaName) {
   };
   const timeoutMs = 6000;
 
-  // 1) Try Nominatim first — best administrative bounding boxes.
+  // 1) Try Nominatim first — best administrative bounding boxes + address details.
   try {
-    const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(canonical)}&format=json&limit=1`;
+    const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(canonical)}&format=json&addressdetails=1&limit=1`;
     const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
     if (res.ok) {
       const data = await res.json();
       const first = Array.isArray(data) ? data[0] : null;
       if (first) {
+        const addr = first.address || {};
+        const city = addr.city || addr.town || addr.village || addr.municipality || first.name || canonical;
+        const state = addr.state || addr.region || "";
+        const country = addr.country || "";
         const bbox = parseBbox(first.boundingbox);
         if (bbox) {
-          return { type: "bbox", south: bbox[0], north: bbox[1], west: bbox[2], east: bbox[3], name: first.name || canonical };
+          return buildBboxMeta(bbox[0], bbox[1], bbox[2], bbox[3], {
+            name: first.name || canonical,
+            city,
+            state,
+            country,
+          });
         }
         if (first.osm_type === "relation" && first.osm_id) {
-          return { type: "relation", id: Number(first.osm_id), name: first.name || canonical };
+          return {
+            type: "relation",
+            id: Number(first.osm_id),
+            name: first.name || canonical,
+            city,
+            state,
+            country,
+            centerLat: Number(first.lat),
+            centerLon: Number(first.lon),
+            searchRadiusMiles: null,
+            searchAreaLabel: city,
+          };
         }
       }
     }
@@ -174,13 +288,21 @@ async function resolveArea(areaName) {
       const features = Array.isArray(data?.features) ? data.features : [];
       const wanted = canonical.toLowerCase();
       const best =
-        features.find((f) => String(f?.properties?.name || "").toLowerCase() === wanted && Array.isArray(f?.properties?.extent)) ||
+        features.find(
+          (f) => String(f?.properties?.name || "").toLowerCase() === wanted && Array.isArray(f?.properties?.extent)
+        ) ||
         features.find((f) => Array.isArray(f?.properties?.extent)) ||
         null;
       if (best) {
         const [west, north, east, south] = best.properties.extent.map(Number);
         if ([west, north, east, south].every(Number.isFinite)) {
-          return { type: "bbox", south, north, west, east, name: best.properties?.city || best.properties?.name || canonical };
+          const props = best.properties || {};
+          return buildBboxMeta(south, north, west, east, {
+            name: props.city || props.name || canonical,
+            city: props.city || props.name || canonical,
+            state: props.state || "",
+            country: props.country || "",
+          });
         }
       }
     }
@@ -199,14 +321,37 @@ async function resolveArea(areaName) {
       const lon = Number(first?.longitude);
       if (Number.isFinite(lat) && Number.isFinite(lon)) {
         const radius = (first?.population || 0) >= 1_000_000 ? 18000 : 12000;
-        return { type: "around", lat, lon, radius, name: first?.name || canonical };
+        const radiusMi = roundMiles(radius);
+        return {
+          type: "around",
+          lat,
+          lon,
+          radius,
+          centerLat: lat,
+          centerLon: lon,
+          name: first?.name || canonical,
+          city: first?.name || canonical,
+          state: first?.admin1 || "",
+          country: first?.country || "",
+          searchRadiusMiles: radiusMi,
+          searchAreaLabel: `${radiusMi} mi radius`,
+        };
       }
     }
   } catch {
     // Fall through to case-insensitive Overpass area match
   }
 
-  return { type: "area_name", name: canonical, original: String(areaName || "").trim() };
+  return {
+    type: "area_name",
+    name: canonical,
+    city: canonical,
+    state: "",
+    country: "",
+    original: String(areaName || "").trim(),
+    searchRadiusMiles: null,
+    searchAreaLabel: canonical,
+  };
 }
 
 export class OverpassAdapter {
@@ -260,7 +405,7 @@ export class OverpassAdapter {
     );
   }
 
-  async search(query) {
+  async searchWithMeta(query) {
     this.validate(query);
     const resolved = await resolveArea(query.area_name);
     const ql = this.buildQuery(query, resolved);
@@ -310,7 +455,6 @@ export class OverpassAdapter {
         continue;
       }
       if (response.status >= 400) {
-        // Some mirrors reject certain User-Agents or headers with 406/403; try the next mirror.
         if (response.status === 403 || response.status === 406) {
           failures.push(`${host}: rejected request (HTTP ${response.status})`);
           continue;
@@ -336,9 +480,38 @@ export class OverpassAdapter {
         continue;
       }
 
-      return parseElements(payload, query.category);
+      const records = parseElements(payload, query.category, resolved);
+      // Compute center if area_name fallback didn't have one
+      let centerLat = resolved?.centerLat ?? null;
+      let centerLon = resolved?.centerLon ?? null;
+      if (!Number.isFinite(centerLat) || !Number.isFinite(centerLon)) {
+        const coords = records.filter((r) => Number.isFinite(r.latitude) && Number.isFinite(r.longitude));
+        if (coords.length > 0) {
+          centerLat = coords.reduce((sum, r) => sum + r.latitude, 0) / coords.length;
+          centerLon = coords.reduce((sum, r) => sum + r.longitude, 0) / coords.length;
+          for (const rec of records) {
+            rec.distance_miles = roundMiles(haversineM(centerLat, centerLon, rec.latitude, rec.longitude));
+          }
+        }
+      }
+
+      return {
+        records,
+        meta: {
+          resolved_area_name: resolved?.city || resolved?.name || query.area_name,
+          search_radius_miles: resolved?.searchRadiusMiles ?? null,
+          search_area_label: resolved?.searchAreaLabel || query.area_name,
+          search_center_lat: centerLat,
+          search_center_lon: centerLon,
+        },
+      };
     }
 
     throw new SourceError(`All Overpass servers failed: ${failures.join("; ")}`, true);
+  }
+
+  async search(query) {
+    const { records } = await this.searchWithMeta(query);
+    return records;
   }
 }

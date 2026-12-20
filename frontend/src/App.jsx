@@ -1,6 +1,13 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 
-const DEFAULT_API = import.meta.env.VITE_API_URL || (typeof window !== "undefined" ? window.location.origin : "");
+const GlobeMapView = lazy(() => import("./GlobeMapView.jsx"));
+
+const DEFAULT_API =
+  import.meta.env.VITE_API_URL ||
+  (typeof window !== "undefined" ? window.location.origin : "");
+
+const API_STORAGE_KEY = "leadatlas_api_url";
+const PAGE_SIZE = 30;
 
 async function api(base, path, options = {}) {
   const cleanedBase = (base || "").replace(/\/+$/, "");
@@ -23,34 +30,75 @@ const STAT_LABELS = [
   ["high_priority_opportunities", "High priority"],
   ["countries_covered", "Countries"],
   ["cities_covered", "Cities"],
-  ["awaiting_verification", "Awaiting verification"],
+  ["awaiting_verification", "Awaiting check"],
 ];
 
-const API_STORAGE_KEY = "leadatlas_api_url";
+function formatStatus(status) {
+  return String(status || "—").replaceAll("_", " ");
+}
+
+function websiteTone(status) {
+  if (status === "official_verified") return "status-good";
+  if (status === "needs_improvement" || status === "social_only" || status === "directory_only") {
+    return "status-warn";
+  }
+  if (status === "inaccessible" || status === "technical_error") return "status-bad";
+  return "status-muted";
+}
+
+function activityTone(status) {
+  if (status === "verified_active" || status === "likely_active") return "status-good";
+  if (status === "temporarily_closed") return "status-warn";
+  if (status === "permanently_closed") return "status-bad";
+  return "status-muted";
+}
+
+function displayPhones(b) {
+  if (Array.isArray(b.phones) && b.phones.length > 0) return b.phones;
+  if (b.phone) return [b.phone];
+  return [];
+}
 
 export default function App() {
-  const [apiBase, setApiBase] = useState(() => localStorage.getItem(API_STORAGE_KEY) || DEFAULT_API);
+  const [view, setView] = useState("dashboard");
+  const [apiBase, setApiBase] = useState(
+    () => localStorage.getItem(API_STORAGE_KEY) || DEFAULT_API
+  );
   const [apiDraft, setApiDraft] = useState(apiBase);
+  const [showConnection, setShowConnection] = useState(false);
+
   const [stats, setStats] = useState(null);
   const [businesses, setBusinesses] = useState([]);
   const [categories, setCategories] = useState([]);
+  const [lastJob, setLastJob] = useState(null);
+
   const [form, setForm] = useState({ category: "", area_name: "", limit: 50 });
+  const [searchFilter, setSearchFilter] = useState("");
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+
+  const [runningJob, setRunningJob] = useState(false);
+  const [verifyingId, setVerifyingId] = useState(null);
+  const [verifyingBatch, setVerifyingBatch] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
 
   const refresh = useCallback(async () => {
     setError("");
     try {
-      const [s, list, cats] = await Promise.all([
+      const [s, list, cats, jobs] = await Promise.all([
         api(apiBase, "/api/stats"),
-        api(apiBase, "/api/businesses?limit=100"),
+        api(apiBase, "/api/businesses?limit=500"),
         api(apiBase, "/api/categories"),
+        api(apiBase, "/api/discovery/jobs?limit=1").catch(() => []),
       ]);
       setStats(s);
-      setBusinesses(list.items);
+      setBusinesses(list.items || []);
       const flat = Object.values(cats).flat();
       setCategories(flat);
       setForm((f) => (f.category ? f : { ...f, category: flat[0] || "" }));
+      if (Array.isArray(jobs) && jobs.length > 0) {
+        setLastJob(jobs[0]);
+      }
     } catch (err) {
       setStats(null);
       setBusinesses([]);
@@ -79,122 +127,395 @@ export default function App() {
   async function runJob(event) {
     event.preventDefault();
     setError("");
+    setRunningJob(true);
     setMessage("Running discovery…");
     try {
       const job = await api(apiBase, "/api/discovery/jobs", {
         method: "POST",
         body: JSON.stringify({ ...form, limit: Number(form.limit) }),
       });
+      setLastJob(job);
+      setVisibleCount(PAGE_SIZE);
+      const areaNote = job.search_area_label ? ` · ${job.search_area_label}` : "";
       setMessage(
-        `Job ${job.status}: fetched ${job.fetched_count}, inserted ${job.inserted_count}, duplicates ${job.duplicate_count}` +
+        `Job ${job.status}: fetched ${job.fetched_count}, inserted ${job.inserted_count}, duplicates ${job.duplicate_count}${areaNote}` +
           (job.error_message ? ` — ${job.error_message}` : "")
       );
-      refresh();
+      await refresh();
     } catch (err) {
       setMessage("");
       setError(err.message);
+    } finally {
+      setRunningJob(false);
     }
   }
 
-  async function verify(id) {
+  async function verifyOne(id) {
     setError("");
+    setVerifyingId(id);
     try {
       await api(apiBase, `/api/businesses/${id}/verify-website`, { method: "POST" });
-      refresh();
+      await refresh();
     } catch (err) {
       setError(err.message);
+    } finally {
+      setVerifyingId(null);
     }
   }
 
+  async function verifyBatch() {
+    setError("");
+    setVerifyingBatch(true);
+    setMessage("Checking websites and extracting public phone numbers…");
+    try {
+      const result = await api(apiBase, "/api/businesses/verify-batch", {
+        method: "POST",
+        body: JSON.stringify({ limit: 15 }),
+      });
+      setMessage(`Checked ${result.checked} website${result.checked === 1 ? "" : "s"}.`);
+      await refresh();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setVerifyingBatch(false);
+    }
+  }
+
+  const filteredBusinesses = useMemo(() => {
+    const q = searchFilter.trim().toLowerCase();
+    if (!q) return businesses;
+    return businesses.filter((b) =>
+      [b.name, b.city, b.address, b.category, ...(b.phones || []), b.phone || ""]
+        .join(" ")
+        .toLowerCase()
+        .includes(q)
+    );
+  }, [businesses, searchFilter]);
+
+  const displayedBusinesses = useMemo(
+    () => filteredBusinesses.slice(0, visibleCount),
+    [filteredBusinesses, visibleCount]
+  );
+
+  const exportUrl = `${(apiBase || "").replace(/\/+$/, "")}/api/export?format=csv`;
+  const uncheckedWithSite = useMemo(
+    () => businesses.filter((b) => b.website && !b.website_checked_at).length,
+    [businesses]
+  );
+
   return (
-    <main className="app">
-      <header>
-        <h1>LeadAtlas</h1>
-        <a className="button" href={`${apiBase}/api/export?format=csv`}>Export CSV</a>
+    <div className="shell">
+      <div className="aurora-bg" aria-hidden="true">
+        <div className="aurora-layer aurora-layer-1" />
+        <div className="aurora-layer aurora-layer-2" />
+        <div className="aurora-layer aurora-layer-3" />
+        <div className="aurora-beam" />
+        <div className="aurora-grid" />
+      </div>
+
+      <header className="topbar">
+        <a
+          href="#dashboard"
+          className="topbar-brand"
+          onClick={(e) => {
+            e.preventDefault();
+            setView("dashboard");
+          }}
+        >
+          LeadAtlas
+        </a>
+
+        <nav className="topbar-nav" aria-label="Primary">
+          <button
+            type="button"
+            className={`nav-link${view === "dashboard" ? " active" : ""}`}
+            onClick={() => setView("dashboard")}
+          >
+            Dashboard
+          </button>
+          <button
+            type="button"
+            className={`nav-link${view === "map" ? " active" : ""}`}
+            onClick={() => setView("map")}
+          >
+            3D Map
+          </button>
+        </nav>
+
+        <div className="topbar-actions">
+          <a className="button" href={exportUrl}>
+            Export CSV
+          </a>
+        </div>
       </header>
 
-      <section className="panel">
-        <h2>Backend connection</h2>
-        <form onSubmit={saveApi} className="api-form">
-          <input
-            value={apiDraft}
-            onChange={(e) => setApiDraft(e.target.value)}
-            placeholder="https://your-api.onrender.com"
-          />
-          <button type="submit">Save</button>
-          <button type="button" onClick={resetApi}>Use built-in</button>
-        </form>
-        <p className="hint">Currently using {apiBase}. Stored in this browser only.</p>
-        {error && <p className="error">{error}</p>}
-      </section>
+      {view === "map" ? (
+        <Suspense
+          fallback={
+            <div className="globe-loading">
+              <span>Loading 3D globe…</span>
+            </div>
+          }
+        >
+          <GlobeMapView businesses={businesses} lastJob={lastJob} />
+        </Suspense>
+      ) : (
+        <main className="app">
+          <section className="hero-heading">
+            <div>
+              <h1>Business Discovery &amp; Opportunity Scoring</h1>
+              <p className="hero-sub">
+                Discover real OpenStreetMap records, check live websites for public phone numbers, and jump into the 3D globe view.
+              </p>
+            </div>
+            {lastJob?.search_area_label && (
+              <div className="hero-meta">
+                <span>{lastJob.resolved_area_name || lastJob.area_name}</span>
+                <span aria-hidden="true">·</span>
+                <span>{lastJob.search_area_label}</span>
+              </div>
+            )}
+          </section>
 
-      <section className="stats">
-        {STAT_LABELS.map(([key, label]) => (
-          <div className="card" key={key}>
-            <span className="value">{stats ? stats[key] : "—"}</span>
-            <span className="label">{label}</span>
-          </div>
-        ))}
-      </section>
-
-      <section className="panel">
-        <h2>Run discovery</h2>
-        <form onSubmit={runJob} className="job-form">
-          <select value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })}>
-            {categories.map((c) => (
-              <option key={c} value={c}>{c.replaceAll("_", " ")}</option>
+          <section className="stats" aria-label="Summary statistics">
+            {STAT_LABELS.map(([key, label]) => (
+              <div className="card" key={key}>
+                <span className="value">{stats ? stats[key] : "—"}</span>
+                <span className="label">{label}</span>
+              </div>
             ))}
-          </select>
-          <input
-            placeholder="Area name, e.g. Toronto"
-            value={form.area_name}
-            onChange={(e) => setForm({ ...form, area_name: e.target.value })}
-            required
-            minLength={2}
-          />
-          <input
-            type="number"
-            min="1"
-            max="500"
-            value={form.limit}
-            onChange={(e) => setForm({ ...form, limit: e.target.value })}
-          />
-          <button type="submit">Run job</button>
-        </form>
-        {message && <p className="status">{message}</p>}
-      </section>
+          </section>
 
-      <section className="panel">
-        <h2>Businesses</h2>
-        {businesses.length === 0 ? (
-          <p className="empty">No businesses yet. Run a discovery job to populate the database.</p>
-        ) : (
-          <table>
-            <thead>
-              <tr>
-                <th>Name</th><th>Category</th><th>City</th><th>Website</th>
-                <th>Activity</th><th>Score</th><th>Lead</th><th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {businesses.map((b) => (
-                <tr key={b.id}>
-                  <td>{b.name}</td>
-                  <td>{b.category.replaceAll("_", " ")}</td>
-                  <td>{b.city || "—"}</td>
-                  <td>{b.website_status}</td>
-                  <td>{b.activity_status}</td>
-                  <td>{b.opportunity_score ?? "—"}</td>
-                  <td>{b.lead_status}</td>
-                  <td>
-                    <button className="link" onClick={() => verify(b.id)}>Verify website</button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </section>
-    </main>
+          <section className="panel">
+            <div className="panel-header">
+              <h2>Run discovery</h2>
+              {lastJob?.search_radius_miles != null && (
+                <span className="panel-meta">
+                  Last area: {lastJob.search_area_label || `${lastJob.search_radius_miles} mi radius`}
+                </span>
+              )}
+            </div>
+            <form onSubmit={runJob} className="job-form">
+              <select
+                aria-label="Business category"
+                value={form.category}
+                onChange={(e) => setForm({ ...form, category: e.target.value })}
+              >
+                {categories.map((c) => (
+                  <option key={c} value={c}>
+                    {c.replaceAll("_", " ")}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="text"
+                placeholder="City or area, e.g. nyc, Toronto"
+                value={form.area_name}
+                onChange={(e) => setForm({ ...form, area_name: e.target.value })}
+                required
+                minLength={2}
+              />
+              <input
+                type="number"
+                aria-label="Maximum results"
+                min="1"
+                max="500"
+                value={form.limit}
+                onChange={(e) => setForm({ ...form, limit: e.target.value })}
+              />
+              <button type="submit" disabled={runningJob}>
+                {runningJob ? "Searching…" : "Run job"}
+              </button>
+            </form>
+            {message && <p className="status">{message}</p>}
+            {error && <p className="error">{error}</p>}
+          </section>
+
+          <section className="panel">
+            <div className="panel-header">
+              <h2>
+                Businesses{" "}
+                {filteredBusinesses.length > 0 && (
+                  <span className="panel-meta">({filteredBusinesses.length})</span>
+                )}
+              </h2>
+              <div className="toolbar">
+                <input
+                  type="search"
+                  className="filter-input"
+                  placeholder="Filter name, city, phone…"
+                  value={searchFilter}
+                  onChange={(e) => {
+                    setSearchFilter(e.target.value);
+                    setVisibleCount(PAGE_SIZE);
+                  }}
+                />
+                {uncheckedWithSite > 0 && (
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={verifyingBatch}
+                    onClick={verifyBatch}
+                  >
+                    {verifyingBatch ? "Checking…" : `Verify websites (${Math.min(15, uncheckedWithSite)})`}
+                  </button>
+                )}
+                <button type="button" className="secondary" onClick={() => setView("map")}>
+                  Open 3D map
+                </button>
+              </div>
+            </div>
+
+            {filteredBusinesses.length === 0 ? (
+              <p className="empty">
+                {businesses.length === 0
+                  ? "No businesses yet. Run a discovery job above to fetch real records."
+                  : "No businesses match that filter."}
+              </p>
+            ) : (
+              <>
+                <div className="table-wrap">
+                  <table className="biz-table">
+                    <thead>
+                      <tr>
+                        <th>Business</th>
+                        <th>City</th>
+                        <th className="num">Miles</th>
+                        <th>Phone numbers</th>
+                        <th>Website</th>
+                        <th>Activity</th>
+                        <th className="num">Score</th>
+                        <th></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {displayedBusinesses.map((b) => {
+                        const phones = displayPhones(b);
+                        return (
+                          <tr key={b.id}>
+                            <td data-label="Business">
+                              <div className="biz-name">{b.name}</div>
+                              <div className="biz-sub">
+                                {formatStatus(b.category)}
+                                {b.address ? ` · ${b.address}` : ""}
+                              </div>
+                              {b.website && (
+                                <a
+                                  className="biz-link"
+                                  href={b.website.includes("://") ? b.website : `https://${b.website}`}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                >
+                                  {b.website.replace(/^https?:\/\/(www\.)?/, "").slice(0, 44)}
+                                </a>
+                              )}
+                            </td>
+                            <td data-label="City">
+                              {b.city || "—"}
+                              {b.region && b.city !== b.region ? (
+                                <div className="biz-sub">{b.region}</div>
+                              ) : null}
+                            </td>
+                            <td className="num" data-label="Miles">
+                              {b.distance_miles != null ? `${b.distance_miles} mi` : "—"}
+                            </td>
+                            <td data-label="Phone">
+                              {phones.length === 0 ? (
+                                <span className="status-muted">—</span>
+                              ) : (
+                                <div className="phone-list">
+                                  {phones.map((num) => (
+                                    <a key={num} href={`tel:${num}`}>
+                                      {num}
+                                    </a>
+                                  ))}
+                                  {Array.isArray(b.phone_sources) && b.phone_sources.length > 0 && (
+                                    <span className="phone-src">
+                                      Source: {b.phone_sources.join(", ")}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                            </td>
+                            <td data-label="Website">
+                              <span className={websiteTone(b.website_status)}>
+                                {formatStatus(b.website_status)}
+                              </span>
+                            </td>
+                            <td data-label="Activity">
+                              <span className={activityTone(b.activity_status)}>
+                                {formatStatus(b.activity_status)}
+                              </span>
+                            </td>
+                            <td className="num score-cell" data-label="Score">
+                              {b.opportunity_score ?? "—"}
+                            </td>
+                            <td data-label="Action">
+                              <div className="row-actions">
+                                <button
+                                  type="button"
+                                  className="link"
+                                  disabled={verifyingId === b.id}
+                                  onClick={() => verifyOne(b.id)}
+                                >
+                                  {verifyingId === b.id ? "Checking…" : "Verify website"}
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {filteredBusinesses.length > visibleCount && (
+                  <div className="show-more">
+                    <button
+                      type="button"
+                      className="secondary"
+                      onClick={() => setVisibleCount((n) => n + PAGE_SIZE)}
+                    >
+                      Show more ({filteredBusinesses.length - visibleCount} remaining)
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </section>
+
+          <section className="panel">
+            <div className="connection-toggle">
+              <div className="connection-label">
+                API endpoint: <strong>{apiBase}</strong>
+              </div>
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => setShowConnection((s) => !s)}
+              >
+                {showConnection ? "Hide connection" : "Connection settings"}
+              </button>
+            </div>
+            {showConnection && (
+              <>
+                <form onSubmit={saveApi} className="api-form" style={{ marginTop: 14 }}>
+                  <input
+                    value={apiDraft}
+                    onChange={(e) => setApiDraft(e.target.value)}
+                    placeholder="https://leadatlas-api.onrender.com"
+                  />
+                  <button type="submit">Save</button>
+                  <button type="button" className="secondary" onClick={resetApi}>
+                    Use built-in
+                  </button>
+                </form>
+                <p className="hint">Stored in this browser only.</p>
+              </>
+            )}
+          </section>
+        </main>
+      )}
+    </div>
   );
 }

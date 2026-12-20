@@ -14,6 +14,7 @@ import { normalizeName } from "./matching.js";
 import {
   applyActivityEvidence,
   runDiscovery,
+  verifyBatchWebsites,
   verifyBusinessWebsite,
 } from "./services.js";
 import { REGISTRY } from "./sources/base.js";
@@ -132,6 +133,21 @@ router.patch("/businesses/:id", (req, res) => {
   }
   business.updated_at = utcNow();
   res.json(business);
+});
+
+router.post("/businesses/verify-batch", async (req, res) => {
+  const ids = Array.isArray(req.body?.ids) ? req.body.ids.slice(0, 25) : null;
+  let targets = [];
+  if (ids && ids.length > 0) {
+    targets = ids.map((id) => getBusinessById(String(id))).filter(Boolean);
+  } else {
+    const limit = Math.max(1, Math.min(25, Number(req.body?.limit || 15)));
+    targets = queryBusinesses({ limit: 500 })
+      .filter((b) => b.website && !b.website_checked_at)
+      .slice(0, limit);
+  }
+  const updated = await verifyBatchWebsites(targets, 4);
+  res.json({ checked: updated.length, items: updated });
 });
 
 router.post("/businesses/:id/verify-website", async (req, res) => {

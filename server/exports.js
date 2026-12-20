@@ -14,6 +14,7 @@ export const DEFAULT_FIELDS = [
   "website",
   "latitude",
   "longitude",
+  "distance_miles",
   "source",
   "source_id",
   "activity_status",

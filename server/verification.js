@@ -1,4 +1,4 @@
-// Website detection and audit checks.
+// Website detection, audit checks, and public contact phone/email extraction.
 // Rules enforced:
 // - A social or directory page is never classified as an official website.
 // - Absence of a website is only "high" confidence when two independent methods agree.
@@ -32,12 +32,95 @@ const THIRD_PARTY_DOMAINS = new Set([...SOCIAL_DOMAINS, ...DIRECTORY_DOMAINS]);
 
 const TITLE_RE = /<title[^>]*>([\s\S]*?)<\/title>/i;
 const VIEWPORT_RE = /<meta[^>]+name=["']viewport["']/i;
-const TEL_RE = /href=["']tel:/i;
-const MAILTO_RE = /href=["']mailto:/i;
+const TEL_RE = /href=["']tel:([^"'?#]+)/gi;
+const MAILTO_RE = /href=["']mailto:([^"'?#]+)/gi;
+const ITEMPROP_TEL_RE = /itemprop=["']telephone["'][^>]*>([^<]{7,30})</gi;
+const TEXT_PHONE_RE = /(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}\b/g;
 const CTA_RE = /book (now|online)|request (an )?appointment|get a quote|order online|contact us/i;
 
 function fullUrl(url) {
-  return url.includes("://") ? url : `https://${url}`;
+  const trimmed = String(url || "").trim();
+  return trimmed.includes("://") ? trimmed : `https://${trimmed}`;
+}
+
+export function normalizePhoneKey(raw) {
+  let digits = String(raw || "").replace(/\D/g, "");
+  if (digits.length === 11 && digits.startsWith("1")) digits = digits.slice(1);
+  return digits;
+}
+
+function formatPhoneClean(raw) {
+  const decoded = decodeURIComponent(String(raw || "")).replace(/^tel:/i, "").trim();
+  const digits = decoded.replace(/\D/g, "");
+  if (digits.length === 10) {
+    return `(${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6)}`;
+  }
+  if (digits.length === 11 && digits.startsWith("1")) {
+    return `+1 (${digits.slice(1, 4)}) ${digits.slice(4, 7)}-${digits.slice(7)}`;
+  }
+  return decoded.replace(/\s+/g, " ");
+}
+
+function isLikelyPhone(raw) {
+  const digits = String(raw || "").replace(/\D/g, "");
+  if (digits.length < 10 || digits.length > 15) return false;
+  // Filter obvious non-phone repeats like 0000000000 or 1234567890 placeholders
+  if (/^(\d)\1{6,}$/.test(digits)) return false;
+  if (digits === "1234567890" || digits === "0123456789") return false;
+  return true;
+}
+
+export function extractPhonesFromHtml(html) {
+  const rawHtml = String(html || "");
+  const seen = new Set();
+  const found = [];
+
+  const add = (candidate) => {
+    try {
+      const clean = formatPhoneClean(candidate);
+      if (!isLikelyPhone(clean)) return;
+      const key = normalizePhoneKey(clean);
+      if (seen.has(key)) return;
+      seen.add(key);
+      found.push(clean);
+    } catch {
+      // Ignore malformed URI components
+    }
+  };
+
+  for (const m of rawHtml.matchAll(TEL_RE)) add(m[1]);
+  for (const m of rawHtml.matchAll(ITEMPROP_TEL_RE)) add(m[1]);
+
+  // Strip non-visible markup before scanning visible text for phone numbers.
+  const visible = rawHtml
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<(script|style|noscript|svg)[^>]*>[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<[^>]+>/g, " ");
+
+  for (const m of visible.matchAll(TEXT_PHONE_RE)) add(m[0]);
+
+  return found.slice(0, 8);
+}
+
+export function extractEmailsFromHtml(html) {
+  const rawHtml = String(html || "");
+  const seen = new Set();
+  const emails = [];
+  for (const m of rawHtml.matchAll(MAILTO_RE)) {
+    try {
+      const email = decodeURIComponent(m[1]).trim().toLowerCase();
+      if (!email || !email.includes("@") || email.includes("example.com") || email.startsWith("noreply@")) {
+        continue;
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) continue;
+      if (seen.has(email)) continue;
+      seen.add(email);
+      emails.push(email);
+    } catch {
+      // Ignore malformed mailto
+    }
+  }
+  return emails.slice(0, 5);
 }
 
 export function hostOf(url) {
@@ -63,12 +146,16 @@ export function isThirdPartyUrl(url) {
 export function parseHtml(html) {
   const text = String(html || "");
   const match = text.match(TITLE_RE);
+  const phones = extractPhonesFromHtml(text);
+  const emails = extractEmailsFromHtml(text);
   return {
     title: match ? match[1].trim().replace(/\s+/g, " ").slice(0, 200) : null,
     hasViewportMeta: VIEWPORT_RE.test(text),
-    hasPhoneLink: TEL_RE.test(text),
-    hasEmailLink: MAILTO_RE.test(text),
+    hasPhoneLink: /href=["']tel:/i.test(text) || phones.length > 0,
+    hasEmailLink: /href=["']mailto:/i.test(text) || emails.length > 0,
     hasCta: CTA_RE.test(text),
+    phones,
+    emails,
   };
 }
 
@@ -126,8 +213,12 @@ function canFetchRobots(robotsText, userAgent, targetUrl) {
 async function defaultFetch(url) {
   return fetch(url, {
     redirect: "follow",
-    headers: { "User-Agent": settings.userAgent },
-    signal: AbortSignal.timeout(settings.httpTimeoutSeconds * 1000),
+    headers: {
+      "User-Agent": settings.userAgent,
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9",
+    },
+    signal: AbortSignal.timeout(Math.min(12, settings.httpTimeoutSeconds) * 1000),
   });
 }
 
@@ -143,58 +234,84 @@ async function robotsAllows(base, target, fetchImpl) {
 }
 
 export async function checkWebsite(url, fetchImpl = defaultFetch) {
-  const target = fullUrl(url);
-  let parsed;
-  try {
-    parsed = new URL(target);
-  } catch (err) {
-    return { reachable: false, error: `Invalid URL: ${err.message}` };
-  }
-  const base = `${parsed.protocol}//${parsed.host}`;
-
-  if (!(await robotsAllows(base, target, fetchImpl))) {
-    return {
-      reachable: false,
-      blockedByRobots: true,
-      error: "Disallowed by robots.txt",
-    };
+  const original = String(url || "").trim();
+  const hasScheme = original.includes("://");
+  const candidates = [fullUrl(original)];
+  if (!hasScheme) {
+    candidates.push(`http://${original}`);
+  } else if (original.startsWith("https://")) {
+    candidates.push(`http://${original.slice("https://".length)}`);
   }
 
-  let response;
-  try {
-    response = await fetchImpl(target);
-  } catch (err) {
-    const causeMsg = err?.cause?.message || err?.cause?.code || "";
-    const message = `${err?.message || err}${causeMsg ? ` (${causeMsg})` : ""}`;
-    const lower = message.toLowerCase();
-    const tlsError = lower.includes("certificate") || lower.includes("ssl") || lower.includes("tls") || lower.includes("cert_");
-    return {
-      reachable: false,
-      tlsError,
-      error: message.slice(0, 300),
-    };
-  }
+  let lastResult = null;
+  for (const target of candidates) {
+    let parsed;
+    try {
+      parsed = new URL(target);
+    } catch (err) {
+      return { reachable: false, error: `Invalid URL: ${err.message}` };
+    }
+    const base = `${parsed.protocol}//${parsed.host}`;
 
-  const finalUrl = response.url || target;
-  if (response.status >= 400) {
+    if (!(await robotsAllows(base, target, fetchImpl))) {
+      return {
+        reachable: false,
+        blockedByRobots: true,
+        error: "Disallowed by robots.txt",
+      };
+    }
+
+    let response;
+    try {
+      response = await fetchImpl(target);
+    } catch (err) {
+      const causeMsg = err?.cause?.message || err?.cause?.code || "";
+      const message = `${err?.message || err}${causeMsg ? ` (${causeMsg})` : ""}`;
+      const lower = message.toLowerCase();
+      const tlsError =
+        lower.includes("certificate") ||
+        lower.includes("ssl") ||
+        lower.includes("tls") ||
+        lower.includes("cert_");
+      lastResult = {
+        reachable: false,
+        tlsError,
+        error: message.slice(0, 300),
+      };
+      // Try HTTP fallback only if TLS didn't explicitly fail on a verified https URL
+      if (!tlsError && candidates.length > 1 && target.startsWith("https://")) {
+        continue;
+      }
+      return lastResult;
+    }
+
+    const finalUrl = response.url || target;
+    if (response.status >= 400) {
+      lastResult = {
+        reachable: false,
+        statusCode: response.status,
+        finalUrl,
+        error: `HTTP ${response.status}`,
+      };
+      if (response.status >= 500 && candidates.length > 1 && target.startsWith("https://")) {
+        continue;
+      }
+      return lastResult;
+    }
+
+    const html = await response.text();
     return {
-      reachable: false,
-      statusCode: response.status,
+      reachable: true,
       finalUrl,
-      error: `HTTP ${response.status}`,
+      statusCode: response.status,
+      https: finalUrl.startsWith("https://"),
+      tlsError: false,
+      blockedByRobots: false,
+      ...parseHtml(html),
     };
   }
 
-  const html = await response.text();
-  return {
-    reachable: true,
-    finalUrl,
-    statusCode: response.status,
-    https: finalUrl.startsWith("https://"),
-    tlsError: false,
-    blockedByRobots: false,
-    ...parseHtml(html),
-  };
+  return lastResult || { reachable: false, error: "Could not reach website" };
 }
 
 export function classifyWebsite(url, check, businessName) {

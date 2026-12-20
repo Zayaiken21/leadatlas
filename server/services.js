@@ -18,6 +18,7 @@ import {
   checkWebsite,
   classifyWebsite,
   isThirdPartyUrl,
+  normalizePhoneKey,
   noWebsiteConfidence,
 } from "./verification.js";
 
@@ -42,7 +43,7 @@ export function rescore(b) {
     mobileOk: b.website_mobile_ok,
     performanceScore: b.website_performance_score,
     hasOnlineBooking: b.has_online_booking,
-    hasContactChannel: Boolean(b.phone || b.email),
+    hasContactChannel: Boolean(b.phone || (b.phones && b.phones.length > 0) || b.email),
     activityStatus: b.activity_status,
     activityConfidence: b.activity_confidence,
     noWebsiteConfidence: b.no_website_confidence,
@@ -71,8 +72,27 @@ export function assessNoWebsite(b) {
       : "Source record lists no website. No independent check has confirmed this yet.";
 }
 
-function buildBusiness(raw, source) {
+function mergePhones(existing = [], foundOnWebsite = []) {
+  const seen = new Set();
+  const merged = [];
+  // Website numbers first since they reflect the live site directly.
+  for (const num of [...foundOnWebsite, ...existing]) {
+    if (!num) continue;
+    const key = normalizePhoneKey(num);
+    if (key.length < 7 || seen.has(key)) continue;
+    seen.add(key);
+    merged.push(num);
+  }
+  return merged.slice(0, 10);
+}
+
+function buildBusiness(raw, source, areaMeta = null) {
   const now = utcNow();
+  const initialPhones = Array.isArray(raw.phones) && raw.phones.length > 0
+    ? raw.phones
+    : raw.phone
+    ? [raw.phone]
+    : [];
   const b = {
     id: newId(),
     name: raw.name,
@@ -80,13 +100,21 @@ function buildBusiness(raw, source) {
     category: raw.category,
     country: raw.country || "",
     region: raw.region || "",
-    city: raw.city || "",
+    city: raw.city || areaMeta?.resolved_area_name || "",
     address: raw.address || "",
-    phone: raw.phone || null,
+    phone: initialPhones[0] || null,
+    phones: initialPhones,
+    phone_sources: Array.isArray(raw.phone_sources)
+      ? raw.phone_sources
+      : initialPhones.length > 0
+      ? ["openstreetmap"]
+      : [],
     email: raw.email || null,
     website: raw.website || null,
     latitude: raw.latitude ?? null,
     longitude: raw.longitude ?? null,
+    distance_miles: raw.distance_miles ?? null,
+    search_area_label: areaMeta?.search_area_label || null,
     has_online_booking: Boolean(raw.has_online_booking),
     source,
     source_id: raw.source_id,
@@ -101,6 +129,7 @@ function buildBusiness(raw, source) {
     website_performance_error: null,
     website_checked_at: null,
     website_reason: "",
+    website_title: null,
     no_website_confidence: "unverified",
     opportunity_score: null,
     score_explanations: [],
@@ -135,6 +164,11 @@ export async function runDiscovery(adapter, query) {
     source: adapter.name,
     category: query.category,
     area_name: query.area_name,
+    resolved_area_name: null,
+    search_radius_miles: null,
+    search_area_label: null,
+    search_center_lat: null,
+    search_center_lon: null,
     status: "running",
     requested_limit: query.limit,
     fetched_count: 0,
@@ -145,9 +179,16 @@ export async function runDiscovery(adapter, query) {
     finished_at: null,
   });
 
-  let rawRecords;
+  let rawRecords = [];
+  let areaMeta = null;
   try {
-    rawRecords = await adapter.search(query);
+    if (typeof adapter.searchWithMeta === "function") {
+      const result = await adapter.searchWithMeta(query);
+      rawRecords = result.records || [];
+      areaMeta = result.meta || null;
+    } else {
+      rawRecords = await adapter.search(query);
+    }
   } catch (err) {
     if (err instanceof SourceError || err?.name === "SourceError") {
       console.warn(`Discovery job ${job.id} failed: ${err.message}`);
@@ -160,6 +201,14 @@ export async function runDiscovery(adapter, query) {
     job.error_message = String(err?.message || err);
     job.finished_at = utcNow();
     return job;
+  }
+
+  if (areaMeta) {
+    job.resolved_area_name = areaMeta.resolved_area_name ?? null;
+    job.search_radius_miles = areaMeta.search_radius_miles ?? null;
+    job.search_area_label = areaMeta.search_area_label ?? null;
+    job.search_center_lat = areaMeta.search_center_lat ?? null;
+    job.search_center_lon = areaMeta.search_center_lon ?? null;
   }
 
   job.fetched_count = rawRecords.length;
@@ -175,7 +224,7 @@ export async function runDiscovery(adapter, query) {
       job.duplicate_count += 1;
       continue;
     }
-    insertBusiness(buildBusiness(raw, adapter.name));
+    insertBusiness(buildBusiness(raw, adapter.name, areaMeta));
     seen.push(candidate);
     job.inserted_count += 1;
   }
@@ -191,11 +240,27 @@ export async function verifyBusinessWebsite(b, fetchImpl, performanceFetchImpl) 
     assessNoWebsite(b);
     b.website_performance_score = null;
     b.website_performance_error = null;
+    b.website_title = null;
   } else {
     const check = isThirdPartyUrl(b.website) ? null : await checkWebsite(b.website, fetchImpl);
     const status = classifyWebsite(b.website, check, b.name);
     b.website_status = status;
     b.website_mobile_ok = check && check.reachable ? Boolean(check.hasViewportMeta) : null;
+    b.website_title = check?.title || null;
+
+    if (check && check.reachable) {
+      if (Array.isArray(check.phones) && check.phones.length > 0) {
+        const merged = mergePhones(b.phones || (b.phone ? [b.phone] : []), check.phones);
+        b.phones = merged;
+        b.phone = merged[0] || b.phone;
+        const srcSet = new Set([...(b.phone_sources || []), "website"]);
+        b.phone_sources = [...srcSet];
+      }
+      if (!b.email && Array.isArray(check.emails) && check.emails.length > 0) {
+        b.email = check.emails[0];
+      }
+    }
+
     if (
       settings.pagespeedEnabled &&
       check &&
@@ -225,6 +290,24 @@ export async function verifyBusinessWebsite(b, fetchImpl, performanceFetchImpl) 
   b.updated_at = now;
   rescore(b);
   return b;
+}
+
+export async function verifyBatchWebsites(businesses, concurrency = 4) {
+  const results = [];
+  let idx = 0;
+  async function worker() {
+    while (idx < businesses.length) {
+      const current = businesses[idx++];
+      try {
+        results.push(await verifyBusinessWebsite(current));
+      } catch {
+        results.push(current);
+      }
+    }
+  }
+  const workers = Array.from({ length: Math.min(concurrency, businesses.length) }, () => worker());
+  await Promise.all(workers);
+  return results;
 }
 
 export function applyActivityEvidence(b, evidence, permanentlyClosed, temporarilyClosed) {
