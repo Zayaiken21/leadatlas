@@ -2,17 +2,18 @@
 services:
   - type: web
     name: leadatlas-api
-    runtime: python
-    rootDir: backend
-    buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    runtime: node
+    buildCommand: npm install && npm run build
+    startCommand: npm start
     healthCheckPath: /api/health
     envVars:
-      - key: PYTHON_VERSION
-        value: "3.12.3"
+      - key: NODE_VERSION
+        value: "22"
       - key: CONTACT_EMAIL
-        sync: false          # you enter this in the Render dashboard
+        sync: false          # enter your email in the Render dashboard
       - key: CORS_ORIGINS
         value: https://zayaiken21.github.io
-      - key: DATABASE_URL
-        value: sqlite:///./leadatlas.db   # temporary; data resets on redeploy
+      - key: OVERPASS_URL
+        value: https://overpass.openstreetmap.fr/api/interpreter
+      - key: PAGESPEED_ENABLED
+        value: "false"
