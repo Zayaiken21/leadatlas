@@ -207,18 +207,18 @@ export function createEarthTextures() {
     ctx.fillText(text, x, y);
   }
 
-  // ---- 2. Roughness Map (slightly reflective ocean vs calm matte land) ----
+  // ---- 2. Roughness Map (velvety reflective ocean sheen vs calm matte land) ----
   const roughCanvas = document.createElement("canvas");
   roughCanvas.width = 1024;
   roughCanvas.height = 512;
   const rctx = roughCanvas.getContext("2d");
   rctx.save();
   rctx.scale(0.5, 0.5);
-  rctx.fillStyle = "#5c5c5c"; // Soft ocean sheen
+  rctx.fillStyle = "#3a3a3a"; // Liquid ocean specular sweep
   rctx.fillRect(0, 0, TEX_W, TEX_H);
   rctx.beginPath();
   traceCollection(rctx, countries, false);
-  rctx.fillStyle = "#dedede"; // Matte calm land
+  rctx.fillStyle = "#e0e0e0"; // Matte sculpted land
   rctx.fill("evenodd");
   rctx.restore();
 
@@ -229,17 +229,49 @@ export function createEarthTextures() {
   const bctx = bumpCanvas.getContext("2d");
   bctx.save();
   bctx.scale(0.5, 0.5);
-  bctx.fillStyle = "#181818";
+  bctx.fillStyle = "#141414";
   bctx.fillRect(0, 0, TEX_W, TEX_H);
   bctx.beginPath();
   traceCollection(bctx, countries, false);
-  bctx.fillStyle = "#7c7c7c";
+  bctx.fillStyle = "#848484";
   bctx.fill("evenodd");
   bctx.beginPath();
   traceCollection(bctx, usStates, false);
-  bctx.fillStyle = "#8a8a8a";
+  bctx.fillStyle = "#949494";
   bctx.fill("evenodd");
   bctx.restore();
 
-  return { colorCanvas, roughCanvas, bumpCanvas };
+  // ---- 4. Soft wispy cloud deck (delicate translucent drifting motion for living 3D depth) ----
+  const cloudCanvas = document.createElement("canvas");
+  cloudCanvas.width = 1024;
+  cloudCanvas.height = 512;
+  const cctx = cloudCanvas.getContext("2d");
+  cctx.clearRect(0, 0, 1024, 512);
+  let seed = 4207;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  };
+  for (let i = 0; i < 110; i++) {
+    const cx = rand() * 1024;
+    const cy = 48 + rand() * 416;
+    const rx = 28 + rand() * 88;
+    const ry = 8 + rand() * 20;
+    const alpha = 0.04 + rand() * 0.09;
+    cctx.save();
+    cctx.translate(cx, cy);
+    cctx.rotate((rand() - 0.5) * 0.28);
+    cctx.scale(1, ry / rx);
+    const g = cctx.createRadialGradient(0, 0, rx * 0.1, 0, 0, rx);
+    g.addColorStop(0, `rgba(219, 234, 254, ${alpha})`);
+    g.addColorStop(0.55, `rgba(186, 230, 253, ${alpha * 0.45})`);
+    g.addColorStop(1, "rgba(186, 230, 253, 0)");
+    cctx.fillStyle = g;
+    cctx.beginPath();
+    cctx.arc(0, 0, rx, 0, Math.PI * 2);
+    cctx.fill();
+    cctx.restore();
+  }
+
+  return { colorCanvas, roughCanvas, bumpCanvas, cloudCanvas };
 }

@@ -210,7 +210,7 @@ function canFetchRobots(robotsText, userAgent, targetUrl) {
   return bestRule ? bestRule.allow : true;
 }
 
-async function defaultFetch(url) {
+async function defaultFetch(url, timeoutMs = 6000) {
   return fetch(url, {
     redirect: "follow",
     headers: {
@@ -218,13 +218,16 @@ async function defaultFetch(url) {
       Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
       "Accept-Language": "en-US,en;q=0.9",
     },
-    signal: AbortSignal.timeout(Math.min(12, settings.httpTimeoutSeconds) * 1000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
 }
 
 async function robotsAllows(base, target, fetchImpl) {
   try {
-    const response = await fetchImpl(`${base}/robots.txt`);
+    const response =
+      fetchImpl === defaultFetch
+        ? await fetchImpl(`${base}/robots.txt`, 2500)
+        : await fetchImpl(`${base}/robots.txt`);
     if (response.status !== 200) return true;
     const text = await response.text();
     return canFetchRobots(text, "LeadAtlas", target);
@@ -263,7 +266,7 @@ export async function checkWebsite(url, fetchImpl = defaultFetch) {
 
     let response;
     try {
-      response = await fetchImpl(target);
+      response = fetchImpl === defaultFetch ? await fetchImpl(target, 6000) : await fetchImpl(target);
     } catch (err) {
       const causeMsg = err?.cause?.message || err?.cause?.code || "";
       const message = `${err?.message || err}${causeMsg ? ` (${causeMsg})` : ""}`;
@@ -273,13 +276,14 @@ export async function checkWebsite(url, fetchImpl = defaultFetch) {
         lower.includes("ssl") ||
         lower.includes("tls") ||
         lower.includes("cert_");
+      const isTimeout = err?.name === "TimeoutError" || err?.name === "AbortError" || lower.includes("aborted");
       lastResult = {
         reachable: false,
         tlsError,
-        error: message.slice(0, 300),
+        error: isTimeout ? "Site timed out (no response)" : message.slice(0, 300),
       };
-      // Try HTTP fallback only if TLS didn't explicitly fail on a verified https URL
-      if (!tlsError && candidates.length > 1 && target.startsWith("https://")) {
+      // Skip retrying plain HTTP if HTTPS already timed out or failed TLS so dead domains fail fast.
+      if (!tlsError && !isTimeout && candidates.length > 1 && target.startsWith("https://")) {
         continue;
       }
       return lastResult;

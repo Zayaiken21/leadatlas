@@ -74,6 +74,7 @@ export default function App() {
 
   const [runningJob, setRunningJob] = useState(false);
   const [verifyingId, setVerifyingId] = useState(null);
+  const [verifyFeedback, setVerifyFeedback] = useState({});
   const [verifyingBatch, setVerifyingBatch] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -137,11 +138,32 @@ export default function App() {
   async function verifyOne(id) {
     setError("");
     setVerifyingId(id);
+    setVerifyFeedback((prev) => ({
+      ...prev,
+      [id]: { tone: "muted", text: "Checking website…" },
+    }));
     try {
-      await api(apiBase, `/api/businesses/${id}/verify-website`, { method: "POST" });
-      await refresh();
+      const updated = await api(apiBase, `/api/businesses/${id}/verify-website`, {
+        method: "POST",
+      });
+      setBusinesses((prev) => prev.map((b) => (b.id === id ? updated : b)));
+      const phoneCount = Array.isArray(updated.phones) ? updated.phones.length : 0;
+      const summary = `${formatStatus(updated.website_status)}${
+        phoneCount > 0 ? ` · ${phoneCount} phone${phoneCount === 1 ? "" : "s"}` : ""
+      }`;
+      setVerifyFeedback((prev) => ({
+        ...prev,
+        [id]: { tone: websiteTone(updated.website_status), text: summary },
+      }));
+      // Refresh aggregate stats without resetting the updated row view
+      api(apiBase, "/api/stats")
+        .then((s) => setStats(s))
+        .catch(() => {});
     } catch (err) {
-      setError(err.message);
+      setVerifyFeedback((prev) => ({
+        ...prev,
+        [id]: { tone: "status-bad", text: err.message || "Check failed" },
+      }));
     } finally {
       setVerifyingId(null);
     }
@@ -487,6 +509,9 @@ export default function App() {
                               <span className={websiteTone(b.website_status)}>
                                 {formatStatus(b.website_status)}
                               </span>
+                              {b.website_reason && b.website_checked_at && (
+                                <div className="biz-sub">{b.website_reason}</div>
+                              )}
                             </td>
                             <td data-label="Activity">
                               <span className={activityTone(b.activity_status)}>
@@ -498,14 +523,27 @@ export default function App() {
                             </td>
                             <td data-label="Action">
                               <div className="row-actions">
-                                <button
-                                  type="button"
-                                  className="link"
-                                  disabled={verifyingId === b.id}
-                                  onClick={() => verifyOne(b.id)}
-                                >
-                                  {verifyingId === b.id ? "Checking…" : "Verify website"}
-                                </button>
+                                {b.website ? (
+                                  <button
+                                    type="button"
+                                    className="link"
+                                    disabled={verifyingId === b.id}
+                                    onClick={() => verifyOne(b.id)}
+                                  >
+                                    {verifyingId === b.id
+                                      ? "Checking…"
+                                      : b.website_checked_at
+                                      ? "Re-check"
+                                      : "Verify website"}
+                                  </button>
+                                ) : (
+                                  <span className="status-muted">No site</span>
+                                )}
+                                {verifyFeedback[b.id] && (
+                                  <span className={`biz-sub ${verifyFeedback[b.id].tone}`}>
+                                    {verifyFeedback[b.id].text}
+                                  </span>
+                                )}
                               </div>
                             </td>
                           </tr>
