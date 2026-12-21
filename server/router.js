@@ -14,7 +14,10 @@ import { exportBusinesses } from "./exports.js";
 import { normalizeName } from "./matching.js";
 import {
   applyActivityEvidence,
+  DEFAULT_SWEEP_HUBS,
+  GLOBAL_HUBS,
   runDiscovery,
+  runGlobalDiscovery,
   verifyBatchWebsites,
   verifyBusinessWebsite,
 } from "./services.js";
@@ -43,6 +46,51 @@ router.get("/categories", (_req, res) => {
   res.json(out);
 });
 
+router.get("/discovery/hubs", (_req, res) => {
+  res.json({
+    hubs: GLOBAL_HUBS,
+    default_sweep: DEFAULT_SWEEP_HUBS,
+  });
+});
+
+router.post("/discovery/global", async (req, res) => {
+  const body = req.body || {};
+  const source = body.source || "openstreetmap_overpass";
+  const category = String(body.category || "all").trim() || "all";
+  const perAreaLimit = body.per_area_limit === undefined ? 20 : Number(body.per_area_limit);
+  const rawAreas = Array.isArray(body.areas) ? body.areas : DEFAULT_SWEEP_HUBS;
+
+  if (category.length > 80) {
+    return res.status(422).json({ detail: "category must be at most 80 characters" });
+  }
+  if (!Number.isInteger(perAreaLimit) || perAreaLimit < 5 || perAreaLimit > 100) {
+    return res.status(422).json({ detail: "per_area_limit must be an integer between 5 and 100" });
+  }
+  const areas = rawAreas
+    .map((a) => String(a || "").trim())
+    .filter((a) => a.length >= 2 && a.length <= 120)
+    .slice(0, 12);
+  if (areas.length === 0) {
+    return res.status(422).json({ detail: "areas must contain at least 1 valid location" });
+  }
+
+  const adapter = REGISTRY.get(source);
+  if (!adapter) {
+    return res.status(404).json({ detail: "Unknown source" });
+  }
+
+  try {
+    const job = await runGlobalDiscovery(adapter, {
+      category,
+      areas,
+      perAreaLimit,
+    });
+    return res.status(201).json(job);
+  } catch (err) {
+    return res.status(400).json({ detail: err.message || String(err) });
+  }
+});
+
 router.post("/discovery/jobs", async (req, res) => {
   const body = req.body || {};
   const source = body.source || "openstreetmap_overpass";
@@ -56,8 +104,8 @@ router.post("/discovery/jobs", async (req, res) => {
   if (area_name.length < 2 || area_name.length > 120) {
     return res.status(422).json({ detail: "area_name must be between 2 and 120 characters" });
   }
-  if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
-    return res.status(422).json({ detail: "limit must be an integer between 1 and 500" });
+  if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+    return res.status(422).json({ detail: "limit must be an integer between 1 and 1000" });
   }
 
   const adapter = REGISTRY.get(source);
@@ -91,7 +139,7 @@ router.get("/businesses", (req, res) => {
       ? Math.max(0, Math.min(100, Number(minScoreRaw)))
       : undefined;
   const rawLimit = req.query.limit === undefined ? 50 : Number(req.query.limit);
-  const limit = Number.isInteger(rawLimit) ? Math.max(1, Math.min(500, rawLimit)) : 50;
+  const limit = Number.isInteger(rawLimit) ? Math.max(1, Math.min(1000, rawLimit)) : 50;
   const rawOffset = req.query.offset === undefined ? 0 : Number(req.query.offset);
   const offset = Number.isInteger(rawOffset) ? Math.max(0, rawOffset) : 0;
 

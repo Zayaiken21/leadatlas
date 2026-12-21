@@ -251,6 +251,155 @@ export async function runDiscovery(adapter, query) {
   return job;
 }
 
+export const GLOBAL_HUBS = [
+  { name: "New York", region: "North America", country: "United States" },
+  { name: "Toronto", region: "North America", country: "Canada" },
+  { name: "Mexico City", region: "North America", country: "Mexico" },
+  { name: "São Paulo", region: "South America", country: "Brazil" },
+  { name: "London", region: "Europe", country: "United Kingdom" },
+  { name: "Paris", region: "Europe", country: "France" },
+  { name: "Berlin", region: "Europe", country: "Germany" },
+  { name: "Lagos", region: "Africa", country: "Nigeria" },
+  { name: "Nairobi", region: "Africa", country: "Kenya" },
+  { name: "Dubai", region: "Middle East", country: "United Arab Emirates" },
+  { name: "Mumbai", region: "Asia", country: "India" },
+  { name: "Singapore", region: "Asia", country: "Singapore" },
+  { name: "Tokyo", region: "Asia", country: "Japan" },
+  { name: "Sydney", region: "Oceania", country: "Australia" },
+];
+
+export const DEFAULT_SWEEP_HUBS = [
+  "New York",
+  "Mexico City",
+  "São Paulo",
+  "London",
+  "Lagos",
+  "Dubai",
+  "Tokyo",
+  "Sydney",
+];
+
+export async function runGlobalDiscovery(
+  adapter,
+  { category = "all", areas = DEFAULT_SWEEP_HUBS, perAreaLimit = 20 } = {}
+) {
+  const uniqueAreas = [...new Set(areas.map((a) => String(a || "").trim()).filter(Boolean))].slice(0, 12);
+  if (uniqueAreas.length === 0) {
+    throw new Error("Provide at least one area for global discovery");
+  }
+  const safeCategory = String(category || "all").trim() || "all";
+  adapter.validate({ category: safeCategory, area_name: uniqueAreas[0], limit: perAreaLimit });
+
+  const job = saveJob({
+    id: newId(),
+    source: adapter.name,
+    category: safeCategory,
+    area_name: "Global sweep",
+    resolved_area_name: `Global sweep (${uniqueAreas.length} hubs)`,
+    search_radius_miles: null,
+    search_area_label: `Global sweep (${uniqueAreas.length} hubs)`,
+    search_distance_origin: null,
+    search_center_lat: null,
+    search_center_lon: null,
+    business_ids: [],
+    status: "running",
+    requested_limit: uniqueAreas.length * perAreaLimit,
+    fetched_count: 0,
+    inserted_count: 0,
+    duplicate_count: 0,
+    error_message: null,
+    created_at: utcNow(),
+    finished_at: null,
+  });
+
+  const results = [];
+  const skipped = [];
+  let cursor = 0;
+  const concurrency = Math.min(3, uniqueAreas.length);
+
+  async function worker() {
+    while (cursor < uniqueAreas.length) {
+      const area = uniqueAreas[cursor++];
+      const query = { category: safeCategory, area_name: area, limit: perAreaLimit };
+      try {
+        adapter.validate(query);
+        if (typeof adapter.searchWithMeta === "function") {
+          const res = await adapter.searchWithMeta(query);
+          results.push({ area, records: res.records || [], meta: res.meta || null });
+        } else {
+          const records = await adapter.search(query);
+          results.push({ area, records: records || [], meta: null });
+        }
+      } catch (err) {
+        skipped.push(`${area} (${String(err?.message || err).slice(0, 80)})`);
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+  const existingPool =
+    safeCategory === "all"
+      ? getAllBusinessesForExport()
+      : getBusinessesByCategory(safeCategory);
+  const seen = existingPool.map((b) => ({ ...candidateOf(b), _id: b.id }));
+  const runIds = new Set();
+  const countries = new Set();
+
+  for (const { area, records, meta } of results) {
+    job.fetched_count += records.length;
+    const hubMeta = {
+      search_area_label: meta?.search_area_label || area,
+      search_distance_origin: null,
+    };
+    for (const raw of records) {
+      if (raw.country) countries.add(raw.country);
+      const existingBySource = findBusinessBySource(adapter.name, raw.source_id);
+      if (existingBySource) {
+        job.duplicate_count += 1;
+        runIds.add(existingBySource.id);
+        continue;
+      }
+      const candidate = candidateOf(raw);
+      const dup = seen.find((other) => isDuplicate(candidate, other));
+      if (dup) {
+        job.duplicate_count += 1;
+        if (dup._id) runIds.add(dup._id);
+        continue;
+      }
+      const cleanedRaw = { ...raw, distance_miles: null };
+      const created = insertBusiness(buildBusiness(cleanedRaw, adapter.name, hubMeta));
+      seen.push({ ...candidate, _id: created.id });
+      runIds.add(created.id);
+      job.inserted_count += 1;
+    }
+  }
+
+  job.business_ids = [...runIds];
+  const succeeded = results.length;
+  if (countries.size > 0) {
+    job.search_area_label = `Global sweep · ${countries.size} ${countries.size === 1 ? "country" : "countries"} (${succeeded}/${uniqueAreas.length} hubs)`;
+    job.resolved_area_name = job.search_area_label;
+  } else {
+    job.search_area_label = `Global sweep (${succeeded}/${uniqueAreas.length} hubs)`;
+    job.resolved_area_name = job.search_area_label;
+  }
+
+  if (succeeded === 0) {
+    job.status = "failed";
+    job.error_message = skipped.length > 0 ? `No hubs responded: ${skipped.join("; ")}` : "No businesses found.";
+  } else if (skipped.length > 0) {
+    job.status = "partial";
+    job.error_message = `Skipped ${skipped.length} hub${skipped.length === 1 ? "" : "s"}: ${skipped.map((s) => s.split(" (")[0]).join(", ")}`;
+  } else {
+    job.status = "completed";
+    job.error_message = null;
+  }
+
+  job.finished_at = utcNow();
+  return job;
+}
+
 export async function verifyBusinessWebsite(b, fetchImpl, performanceFetchImpl) {
   if (!b.website) {
     assessNoWebsite(b);

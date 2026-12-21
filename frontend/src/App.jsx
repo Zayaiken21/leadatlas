@@ -18,6 +18,23 @@ const DEFAULT_API =
 
 const PAGE_SIZE = 30;
 
+const QUICK_PLACES = [
+  "New York",
+  "London",
+  "Toronto",
+  "Lagos",
+  "Dubai",
+  "Tokyo",
+  "Sydney",
+  "Paris",
+  "São Paulo",
+  "Mexico City",
+  "Nairobi",
+  "Mumbai",
+  "Berlin",
+  "Singapore",
+];
+
 async function api(base, path, options = {}) {
   const cleanedBase = (base || "").replace(/\/+$/, "");
   const response = await fetch(`${cleanedBase}${path}`, {
@@ -102,8 +119,8 @@ export default function App() {
       const effectiveScope = overrideScope || runScope;
       const jobQuery =
         effectiveScope === "current" && latestJob?.id
-          ? `/api/businesses?job_id=${encodeURIComponent(latestJob.id)}&limit=500`
-          : "/api/businesses?limit=500";
+          ? `/api/businesses?job_id=${encodeURIComponent(latestJob.id)}&limit=1000`
+          : "/api/businesses?limit=1000";
       const list = await api(apiBase, jobQuery);
 
       setStats(s);
@@ -136,15 +153,63 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, []);
 
-  async function runJob(event) {
-    event.preventDefault();
+  async function runAreaJob(areaName) {
+    const targetArea = String(areaName || form.area_name || "").trim();
+    if (targetArea.length < 2) return;
     setError("");
     setRunningJob(true);
-    setMessage("Running discovery…");
+    setMessage(`Searching ${targetArea}…`);
     try {
+      const clampedLimit = Math.max(1, Math.min(1000, Math.round(Number(form.limit) || 50)));
       const job = await api(apiBase, "/api/discovery/jobs", {
         method: "POST",
-        body: JSON.stringify({ ...form, limit: Number(form.limit) }),
+        body: JSON.stringify({
+          category: form.category || "all",
+          area_name: targetArea,
+          limit: clampedLimit,
+        }),
+      });
+      setLastJob(job);
+      setRunScope("current");
+      setActiveCategory("all");
+      setSearchFilter("");
+      setVerifyFeedback({});
+      setVisibleCount(PAGE_SIZE);
+      const areaNote = job.search_area_label ? ` · ${job.search_area_label}` : "";
+      setMessage(
+        `Job ${job.status}: fetched ${job.fetched_count}, inserted ${job.inserted_count}, duplicates ${job.duplicate_count}${areaNote}` +
+          (job.error_message ? ` — ${job.error_message}` : "")
+      );
+      await refresh(job, "current");
+    } catch (err) {
+      setMessage("");
+      setError(err.message);
+    } finally {
+      setRunningJob(false);
+    }
+  }
+
+  async function runJob(event) {
+    event.preventDefault();
+    await runAreaJob(form.area_name);
+  }
+
+  async function runQuickPlace(place) {
+    setForm((prev) => ({ ...prev, area_name: place }));
+    await runAreaJob(place);
+  }
+
+  async function runGlobalSweep() {
+    setError("");
+    setRunningJob(true);
+    setMessage("Running global sweep across 8 cities and 6 continents…");
+    try {
+      const job = await api(apiBase, "/api/discovery/global", {
+        method: "POST",
+        body: JSON.stringify({
+          category: form.category || "all",
+          per_area_limit: 20,
+        }),
       });
       setLastJob(job);
       setRunScope("current");
@@ -416,19 +481,19 @@ export default function App() {
               <input
                 type="text"
                 aria-label="City, state, or country"
-                placeholder="City, state, or country (e.g. nyc, Texas, USA)"
+                placeholder="City, state, or country (e.g. Tokyo, Germany, Lagos)"
                 value={form.area_name}
                 onChange={(e) => setForm({ ...form, area_name: e.target.value })}
                 required
                 minLength={2}
               />
-              <label className="limit-field" title="Maximum number of businesses to fetch per run (1–500)">
+              <label className="limit-field" title="Maximum number of businesses to fetch per run (1–1000)">
                 <span>Max results</span>
                 <input
                   type="number"
                   aria-label="Maximum results"
                   min="1"
-                  max="500"
+                  max="1000"
                   value={form.limit}
                   onChange={(e) => setForm({ ...form, limit: e.target.value })}
                 />
@@ -437,6 +502,28 @@ export default function App() {
                 {runningJob ? "Searching…" : "Run job"}
               </button>
             </form>
+            <div className="quick-places" aria-label="Explore global places">
+              <span className="quick-places-label">Explore places</span>
+              <button
+                type="button"
+                className="quick-place-btn quick-place-sweep"
+                disabled={runningJob}
+                onClick={runGlobalSweep}
+              >
+                Global sweep
+              </button>
+              {QUICK_PLACES.map((place) => (
+                <button
+                  key={place}
+                  type="button"
+                  className="quick-place-btn"
+                  disabled={runningJob}
+                  onClick={() => runQuickPlace(place)}
+                >
+                  {place}
+                </button>
+              ))}
+            </div>
             {message && <p className="status">{message}</p>}
             {error && <p className="error">{error}</p>}
           </section>

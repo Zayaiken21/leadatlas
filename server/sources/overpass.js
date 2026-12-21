@@ -8,44 +8,87 @@ import { SourceError } from "./base.js";
 const METERS_PER_MILE = 1609.344;
 
 export const CATEGORY_TAGS = {
-  restaurants: [["amenity", "restaurant"], ["amenity", "cafe"], ["amenity", "fast_food"]],
-  automotive_services: [["shop", "car_repair"]],
-  plumbers: [["craft", "plumber"]],
-  electricians: [["craft", "electrician"]],
-  dentists: [["amenity", "dentist"]],
-  barbershops: [["shop", "barber"], ["shop", "hairdresser"]],
-  beauty_salons: [["shop", "beauty"]],
-  gyms: [["leisure", "fitness_centre"]],
-  hotels: [["tourism", "hotel"]],
-  law_firms: [["office", "lawyer"]],
   accounting_firms: [["office", "accountant"]],
-  real_estate_agencies: [["office", "estate_agent"]],
-  clothing_stores: [["shop", "clothes"]],
-  childcare_providers: [["amenity", "kindergarten"]],
+  architects: [["office", "architect"]],
+  automotive_services: [["shop", "car_repair"], ["shop", "tyres"], ["shop", "car_parts"], ["amenity", "car_wash"]],
+  bakeries: [["shop", "bakery"], ["shop", "pastry"]],
+  barbershops: [["shop", "barber"], ["shop", "hairdresser"]],
+  bars_pubs: [["amenity", "bar"], ["amenity", "pub"]],
+  beauty_salons: [["shop", "beauty"], ["shop", "cosmetics"], ["shop", "nails"]],
+  bookstores: [["shop", "books"]],
+  car_dealerships: [["shop", "car"], ["shop", "motorcycle"]],
+  childcare_providers: [["amenity", "kindergarten"], ["amenity", "childcare"]],
+  cleaning_services: [["craft", "cleaning"], ["office", "cleaning"]],
+  clothing_stores: [["shop", "clothes"], ["shop", "shoes"], ["shop", "boutique"], ["shop", "tailor"]],
+  contractors: [["craft", "builder"], ["craft", "carpenter"], ["craft", "painter"], ["craft", "mason"], ["office", "construction_company"]],
+  coworking_spaces: [["amenity", "coworking_space"], ["office", "coworking"]],
+  dentists: [["amenity", "dentist"]],
+  electricians: [["craft", "electrician"]],
+  electronics_shops: [["shop", "electronics"], ["shop", "computer"], ["shop", "mobile_phone"], ["craft", "electronics_repair"]],
+  florists: [["shop", "florist"]],
+  furniture_stores: [["shop", "furniture"], ["shop", "interior_decoration"]],
+  grocery_markets: [["shop", "supermarket"], ["shop", "convenience"], ["shop", "greengrocer"], ["shop", "butcher"]],
+  gyms: [["leisure", "fitness_centre"], ["leisure", "sports_centre"], ["leisure", "yoga"]],
+  hardware_stores: [["shop", "hardware"], ["shop", "doityourself"], ["shop", "paint"]],
+  hotels: [["tourism", "hotel"], ["tourism", "guest_house"], ["tourism", "motel"], ["tourism", "hostel"]],
+  hvac_services: [["craft", "hvac"], ["craft", "heating_engineer"]],
+  insurance_agencies: [["office", "insurance"]],
+  it_services: [["office", "it"], ["office", "software"]],
+  jewelry_stores: [["shop", "jewelry"], ["shop", "watches"]],
+  landscaping: [["craft", "gardener"], ["office", "landscape_architect"]],
+  laundry_services: [["shop", "laundry"], ["shop", "dry_cleaning"]],
+  law_firms: [["office", "lawyer"], ["office", "notary"]],
+  locksmiths: [["craft", "locksmith"]],
+  medical_clinics: [["amenity", "clinic"], ["amenity", "doctors"], ["healthcare", "clinic"]],
+  opticians: [["shop", "optician"]],
+  pet_services: [["shop", "pet"], ["shop", "pet_grooming"]],
+  pharmacies: [["amenity", "pharmacy"]],
   photography: [["shop", "photo"]],
+  plumbers: [["craft", "plumber"]],
+  printing_services: [["shop", "copyshop"], ["craft", "printer"]],
+  real_estate_agencies: [["office", "estate_agent"]],
+  restaurants: [["amenity", "restaurant"], ["amenity", "cafe"], ["amenity", "fast_food"]],
+  roofing: [["craft", "roofer"]],
+  schools_tutoring: [["amenity", "language_school"], ["amenity", "music_school"], ["amenity", "driving_school"]],
+  spas_wellness: [["shop", "massage"], ["leisure", "spa"]],
+  travel_agencies: [["shop", "travel_agency"], ["office", "travel_agent"]],
+  veterinarians: [["amenity", "veterinary"]],
 };
 
 export const ALL_CATEGORIES_KEY = "all";
 
-const ALL_CATEGORY_TAGS = (() => {
-  const seen = new Set();
-  const out = [];
-  for (const pairs of Object.values(CATEGORY_TAGS)) {
+const TAG_TO_CATEGORY = (() => {
+  const map = new Map();
+  for (const [cat, pairs] of Object.entries(CATEGORY_TAGS)) {
     for (const [k, v] of pairs) {
       const id = `${k}=${v}`;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      out.push([k, v]);
+      if (!map.has(id)) map.set(id, cat);
     }
   }
-  return out;
+  return map;
+})();
+
+function groupTagPairs(pairs) {
+  const byKey = new Map();
+  for (const [k, v] of pairs) {
+    if (!byKey.has(k)) byKey.set(k, new Set());
+    byKey.get(k).add(v);
+  }
+  return [...byKey.entries()].map(([k, values]) => [k, [...values]]);
+}
+
+const ALL_CATEGORY_GROUPS = (() => {
+  const pairs = [];
+  for (const list of Object.values(CATEGORY_TAGS)) {
+    for (const pair of list) pairs.push(pair);
+  }
+  return groupTagPairs(pairs);
 })();
 
 function inferCategoryFromTags(tags = {}) {
-  for (const [cat, pairs] of Object.entries(CATEGORY_TAGS)) {
-    for (const [k, v] of pairs) {
-      if (tags[k] === v) return cat;
-    }
+  for (const [key, val] of Object.entries(tags)) {
+    const match = TAG_TO_CATEGORY.get(`${key}=${val}`);
+    if (match) return match;
   }
   return "other";
 }
@@ -186,8 +229,13 @@ function resolveBusinessCity(tags, lat, lon, areaMeta) {
   return (
     rawCity ||
     tags["addr:suburb"] ||
+    tags["addr:district"] ||
     tags["addr:city_district"] ||
+    tags["addr:subdistrict"] ||
+    tags["addr:ward"] ||
+    tags["addr:quarter"] ||
     tags["addr:neighbourhood"] ||
+    tags["addr:municipality"] ||
     tags["is_in:city"] ||
     areaMeta?.city ||
     (!isBroadPlaceType(areaMeta?.placeType) ? areaMeta?.name : "") ||
@@ -205,7 +253,12 @@ export function parseElements(payload, category, areaMeta = null) {
 
   for (const element of payload?.elements || []) {
     const tags = element.tags || {};
-    const name = String(tags.name || "").trim();
+    const localName = String(tags.name || "").trim();
+    const enName = String(tags["name:en"] || "").trim();
+    const name =
+      localName && enName && localName.toLowerCase() !== enName.toLowerCase()
+        ? `${localName} (${enName})`
+        : localName || enName || String(tags["official_name"] || "").trim();
     if (!name) continue;
     const center = element.center || {};
     const lat = element.lat ?? center.lat ?? null;
@@ -215,7 +268,12 @@ export function parseElements(payload, category, areaMeta = null) {
     const phones = extractOsmPhones(tags);
     const city = resolveBusinessCity(tags, lat, lon, areaMeta);
     const region =
-      tags["addr:state"] || tags["addr:province"] || areaMeta?.state || "";
+      tags["addr:state"] ||
+      tags["addr:province"] ||
+      tags["addr:prefecture"] ||
+      tags["addr:county"] ||
+      areaMeta?.state ||
+      "";
     const country = tags["addr:country"] || areaMeta?.country || "";
     const distanceMiles =
       hasCenter && Number.isFinite(Number(lat)) && Number.isFinite(Number(lon))
@@ -287,6 +345,7 @@ const AREA_ALIASES = new Map([
   ["nyc", "New York"],
   ["ny city", "New York"],
   ["new york city", "New York"],
+  ["bk", "Brooklyn"],
   ["la", "Los Angeles"],
   ["l.a.", "Los Angeles"],
   ["sf", "San Francisco"],
@@ -300,11 +359,36 @@ const AREA_ALIASES = new Map([
   ["atl", "Atlanta"],
   ["vegas", "Las Vegas"],
   ["nola", "New Orleans"],
+  ["cdmx", "Mexico City"],
+  ["df", "Mexico City"],
+  ["rio", "Rio de Janeiro"],
+  ["sp", "São Paulo"],
+  ["sao paulo", "São Paulo"],
+  ["joburg", "Johannesburg"],
+  ["hk", "Hong Kong"],
+  ["bangalore", "Bengaluru"],
   ["uk", "United Kingdom"],
+  ["gb", "United Kingdom"],
   ["usa", "United States"],
   ["us", "United States"],
   ["uae", "United Arab Emirates"],
-  ["bk", "Brooklyn"],
+  ["ksa", "Saudi Arabia"],
+  ["saudi", "Saudi Arabia"],
+  ["nz", "New Zealand"],
+  ["de", "Germany"],
+  ["fr", "France"],
+  ["es", "Spain"],
+  ["it", "Italy"],
+  ["jp", "Japan"],
+  ["au", "Australia"],
+  ["ca", "Canada"],
+  ["br", "Brazil"],
+  ["mx", "Mexico"],
+  ["ng", "Nigeria"],
+  ["gh", "Ghana"],
+  ["ke", "Kenya"],
+  ["in", "India"],
+  ["za", "South Africa"],
 ]);
 
 function normalizeAreaInput(raw) {
@@ -373,12 +457,13 @@ async function resolveArea(areaName) {
   const headers = {
     "User-Agent": settings.userAgent,
     Accept: "application/json",
+    "Accept-Language": "en",
   };
   const timeoutMs = 6000;
 
   // 1) Try Nominatim first — best administrative relations (exact city, state, or country boundaries).
   try {
-    const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(canonical)}&format=json&addressdetails=1&limit=1`;
+    const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(canonical)}&format=json&addressdetails=1&accept-language=en&limit=1`;
     const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
     if (res.ok) {
       const data = await res.json();
@@ -437,7 +522,7 @@ async function resolveArea(areaName) {
 
   // 2) Try Photon geocoder backup, restricted to places so we don't pick a random building.
   try {
-    const url = `https://photon.komoot.io/api/?q=${encodeURIComponent(canonical)}&limit=5&osm_tag=place`;
+    const url = `https://photon.komoot.io/api/?q=${encodeURIComponent(canonical)}&limit=5&osm_tag=place&lang=en`;
     const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
     if (res.ok) {
       const data = await res.json();
@@ -571,33 +656,39 @@ export class OverpassAdapter {
 
   buildQuery(query, resolved = null) {
     const isAll = query.category === ALL_CATEGORIES_KEY;
-    const tags = isAll ? ALL_CATEGORY_TAGS : CATEGORY_TAGS[query.category];
+    const groups = isAll
+      ? ALL_CATEGORY_GROUPS
+      : groupTagPairs(CATEGORY_TAGS[query.category]);
     const broad = isBroadPlaceType(resolved?.placeType);
     const timeoutSec = broad || isAll ? 45 : 25;
+    const makeClauses = (suffix) =>
+      groups
+        .map(([key, values]) =>
+          values.length === 1
+            ? `nwr["${key}"="${values[0]}"]${suffix};`
+            : `nwr["${key}"~"^(${values.join("|")})$"]${suffix};`
+        )
+        .join("");
+
     if (resolved?.type === "relation") {
       const areaId = 3600000000 + resolved.id;
-      const clauses = tags.map(([key, value]) => `nwr["${key}"="${value}"](area.searchArea);`).join("");
-      return `[out:json][timeout:${timeoutSec}];area(${areaId})->.searchArea;(${clauses});out center ${query.limit};`;
+      return `[out:json][timeout:${timeoutSec}];area(${areaId})->.searchArea;(${makeClauses("(area.searchArea)")});out center ${query.limit};`;
     }
     if (resolved?.type === "bbox") {
       const filter = `(${resolved.south},${resolved.west},${resolved.north},${resolved.east})`;
-      const clauses = tags.map(([key, value]) => `nwr["${key}"="${value}"]${filter};`).join("");
-      return `[out:json][timeout:${timeoutSec}];(${clauses});out center ${query.limit};`;
+      return `[out:json][timeout:${timeoutSec}];(${makeClauses(filter)});out center ${query.limit};`;
     }
 
     const name = resolved?.name || normalizeAreaInput(query.area_name);
     const escaped = escapeOverpassRegex(name);
     const origEscaped = escapeOverpassRegex(resolved?.original || query.area_name);
-    const clauses = tags
-      .map(([key, value]) => `nwr["${key}"="${value}"](area.searchArea);`)
-      .join("");
     const areaMatchers =
       `area["name"~"^${escaped}$",i]["boundary"="administrative"];` +
       `area["short_name"~"^${origEscaped}$",i]["boundary"="administrative"];`;
     return (
       `[out:json][timeout:${timeoutSec}];` +
       `(${areaMatchers})->.searchArea;` +
-      `(${clauses});out center ${query.limit};`
+      `(${makeClauses("(area.searchArea)")});out center ${query.limit};`
     );
   }
 
