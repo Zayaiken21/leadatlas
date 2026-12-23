@@ -253,6 +253,9 @@ export function parseElements(payload, category, areaMeta = null) {
 
   for (const element of payload?.elements || []) {
     const tags = element.tags || {};
+    if (["police", "fire_station", "prison", "courthouse"].includes(tags.amenity)) {
+      continue;
+    }
     const localName = String(tags.name || "").trim();
     const enName = String(tags["name:en"] || "").trim();
     const name =
@@ -306,15 +309,13 @@ export function parseElements(payload, category, areaMeta = null) {
   return records;
 }
 
-const RETRY_DELAYS_MS = [1500];
 const BUSY_STATUSES = new Set([429, 502, 503, 504]);
 
 // Prioritize fast, reliable public Overpass mirrors ahead of frequently overloaded defaults.
 const FALLBACK_ENDPOINTS = [
-  "https://overpass.openstreetmap.fr/api/interpreter",
   "https://overpass.kumi.systems/api/interpreter",
+  "https://overpass.openstreetmap.fr/api/interpreter",
   "https://overpass-api.de/api/interpreter",
-  "https://maps.vk.com/osm/tools/overpass/api/interpreter",
   "https://overpass.private.coffee/api/interpreter",
 ];
 
@@ -323,8 +324,263 @@ function endpoints() {
   return [...new Set([...configured, ...FALLBACK_ENDPOINTS])];
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+// Spread broad country/state searches across real major cities so queries return fast in 1-4s
+// with genuine geographic diversity instead of timing out scanning an entire country relation.
+const BROAD_AREA_HUBS = new Map([
+  ["united states", ["New York", "Chicago", "Los Angeles", "Miami"]],
+  ["usa", ["New York", "Chicago", "Los Angeles", "Miami"]],
+  ["canada", ["Toronto", "Vancouver", "Montreal", "Calgary"]],
+  ["united kingdom", ["London", "Manchester", "Edinburgh", "Birmingham"]],
+  ["england", ["London", "Manchester", "Birmingham", "Bristol"]],
+  ["scotland", ["Edinburgh", "Glasgow", "Aberdeen"]],
+  ["germany", ["Berlin", "Munich", "Hamburg", "Frankfurt"]],
+  ["france", ["Paris", "Lyon", "Marseille", "Toulouse"]],
+  ["spain", ["Madrid", "Barcelona", "Valencia", "Seville"]],
+  ["italy", ["Rome", "Milan", "Naples", "Turin"]],
+  ["netherlands", ["Amsterdam", "Rotterdam", "Utrecht"]],
+  ["poland", ["Warsaw", "Krakow", "Gdansk"]],
+  ["portugal", ["Lisbon", "Porto"]],
+  ["sweden", ["Stockholm", "Gothenburg"]],
+  ["norway", ["Oslo", "Bergen"]],
+  ["switzerland", ["Zurich", "Geneva", "Basel"]],
+  ["australia", ["Sydney", "Melbourne", "Brisbane", "Perth"]],
+  ["new zealand", ["Auckland", "Wellington", "Christchurch"]],
+  ["japan", ["Tokyo", "Osaka", "Kyoto", "Yokohama"]],
+  ["south korea", ["Seoul", "Busan", "Incheon"]],
+  ["china", ["Shanghai", "Beijing", "Shenzhen"]],
+  ["india", ["Mumbai", "Bengaluru", "New Delhi", "Hyderabad"]],
+  ["brazil", ["São Paulo", "Rio de Janeiro", "Belo Horizonte", "Curitiba"]],
+  ["mexico", ["Mexico City", "Guadalajara", "Monterrey"]],
+  ["argentina", ["Buenos Aires", "Cordoba", "Rosario"]],
+  ["colombia", ["Bogota", "Medellin", "Cali"]],
+  ["chile", ["Santiago", "Valparaiso"]],
+  ["nigeria", ["Lagos", "Abuja", "Port Harcourt", "Ibadan"]],
+  ["kenya", ["Nairobi", "Mombasa", "Kisumu"]],
+  ["south africa", ["Johannesburg", "Cape Town", "Durban"]],
+  ["ghana", ["Accra", "Kumasi"]],
+  ["egypt", ["Cairo", "Alexandria"]],
+  ["morocco", ["Casablanca", "Marrakech", "Rabat"]],
+  ["united arab emirates", ["Dubai", "Abu Dhabi", "Sharjah"]],
+  ["saudi arabia", ["Riyadh", "Jeddah"]],
+  ["turkey", ["Istanbul", "Ankara", "Izmir"]],
+  ["indonesia", ["Jakarta", "Bali", "Surabaya"]],
+  ["philippines", ["Manila", "Cebu City", "Davao City"]],
+  ["thailand", ["Bangkok", "Chiang Mai", "Phuket"]],
+  ["vietnam", ["Ho Chi Minh City", "Hanoi", "Da Nang"]],
+  ["malaysia", ["Kuala Lumpur", "George Town"]],
+  // Large US states & Canadian provinces
+  ["texas", ["Austin, TX", "Houston, TX", "Dallas, TX", "San Antonio, TX"]],
+  ["california", ["Los Angeles, CA", "San Francisco, CA", "San Diego, CA", "Sacramento, CA"]],
+  ["florida", ["Miami, FL", "Orlando, FL", "Tampa, FL", "Jacksonville, FL"]],
+  ["new york", ["New York, NY", "Buffalo, NY", "Rochester, NY"]],
+  ["georgia", ["Atlanta, GA", "Savannah, GA", "Augusta, GA"]],
+  ["illinois", ["Chicago, IL", "Springfield, IL", "Naperville, IL"]],
+  ["pennsylvania", ["Philadelphia, PA", "Pittsburgh, PA"]],
+  ["ohio", ["Columbus, OH", "Cleveland, OH", "Cincinnati, OH"]],
+  ["north carolina", ["Charlotte, NC", "Raleigh, NC", "Durham, NC"]],
+  ["michigan", ["Detroit, MI", "Grand Rapids, MI", "Ann Arbor, MI"]],
+  ["arizona", ["Phoenix, AZ", "Tucson, AZ", "Scottsdale, AZ"]],
+  ["washington", ["Seattle, WA", "Spokane, WA", "Tacoma, WA"]],
+  ["colorado", ["Denver, CO", "Boulder, CO", "Colorado Springs, CO"]],
+  ["virginia", ["Richmond, VA", "Virginia Beach, VA", "Arlington, VA"]],
+  ["massachusetts", ["Boston, MA", "Cambridge, MA", "Worcester, MA"]],
+  ["tennessee", ["Nashville, TN", "Memphis, TN", "Knoxville, TN"]],
+  ["nevada", ["Las Vegas, NV", "Reno, NV"]],
+  ["oregon", ["Portland, OR", "Eugene, OR"]],
+  ["minnesota", ["Minneapolis, MN", "Saint Paul, MN"]],
+  ["missouri", ["Kansas City, MO", "St. Louis, MO"]],
+  ["maryland", ["Baltimore, MD", "Bethesda, MD"]],
+  ["new jersey", ["Newark, NJ", "Jersey City, NJ", "Hoboken, NJ"]],
+  ["ontario", ["Toronto", "Ottawa", "Hamilton"]],
+  ["quebec", ["Montreal", "Quebec City"]],
+  ["british columbia", ["Vancouver", "Victoria"]],
+  ["alberta", ["Calgary", "Edmonton"]],
+  ["bavaria", ["Munich", "Nuremberg", "Augsburg"]],
+]);
+
+const SUGGEST_CACHE = new Map();
+const SUGGEST_TTL_MS = 60_000;
+let nominatimCooldownUntil = 0;
+
+async function resolveUsZip(zip) {
+  try {
+    const res = await fetch(`https://api.zippopotam.us/us/${encodeURIComponent(zip)}`, {
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const place = Array.isArray(data?.places) ? data.places[0] : null;
+    const lat = Number(place?.latitude);
+    const lon = Number(place?.longitude);
+    if (!place || !Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+    const city = String(place["place name"] || "").trim();
+    const state = String(place.state || "").trim();
+    const country = String(data.country || "United States").trim();
+    const label = formatPlaceLabel([`${zip} (${city || state})`, state, country]);
+    return { zip, city, state, country, lat, lon, label };
+  } catch {
+    return null;
+  }
+}
+
+function isHugeBbox(bbox) {
+  if (!Array.isArray(bbox) || bbox.length !== 4) return false;
+  const latSpan = Math.abs(Number(bbox[1]) - Number(bbox[0]));
+  const lonSpan = Math.abs(Number(bbox[3]) - Number(bbox[2]));
+  return latSpan > 1.8 || lonSpan > 2.2;
+}
+
+function getBroadHubsFor(resolved, rawAreaName) {
+  const keys = [
+    String(rawAreaName || "").trim().toLowerCase(),
+    normalizeAreaInput(rawAreaName).toLowerCase(),
+    String(resolved?.name || "").trim().toLowerCase(),
+    String(resolved?.country || "").trim().toLowerCase(),
+    String(resolved?.state || "").trim().toLowerCase(),
+  ];
+  // Only match state/country hubs when the resolved area is actually broad/huge (don't hijack "New York City" or "Georgia" city).
+  const isStateOrCountry =
+    isBroadPlaceType(resolved?.placeType) || isHugeBbox(resolved?.bbox);
+  if (!isStateOrCountry) {
+    // Handle exact bare alias like "usa", "uk", "tx" when geocoder returned something ambiguous
+    const rawKey = keys[1];
+    if (["united states", "canada", "united kingdom", "germany", "france", "spain", "italy", "japan", "australia", "brazil", "mexico", "nigeria", "india", "kenya", "south africa", "united arab emirates"].includes(rawKey)) {
+      return BROAD_AREA_HUBS.get(rawKey) || null;
+    }
+    return null;
+  }
+  for (const key of keys) {
+    if (!key) continue;
+    // Skip country key when user actually asked for a specific state inside that country
+    if (resolved?.placeType !== "country" && key === String(resolved?.country || "").trim().toLowerCase()) {
+      continue;
+    }
+    if (BROAD_AREA_HUBS.has(key)) return BROAD_AREA_HUBS.get(key);
+  }
+  return null;
+}
+
+function makeFocusedBbox(lat, lon, halfDeg = 0.14) {
+  const safeLat = Number(lat);
+  const safeLon = Number(lon);
+  if (!Number.isFinite(safeLat) || !Number.isFinite(safeLon)) return null;
+  const lonScale = Math.max(0.35, Math.cos((safeLat * Math.PI) / 180));
+  const dLon = halfDeg / lonScale;
+  return {
+    south: Math.max(-85, safeLat - halfDeg),
+    north: Math.min(85, safeLat + halfDeg),
+    west: Math.max(-180, safeLon - dLon),
+    east: Math.min(180, safeLon + dLon),
+  };
+}
+
+export async function suggestAreas(queryText) {
+  const cleaned = String(queryText || "").trim();
+  if (cleaned.length < 2) return [];
+  const cacheKey = cleaned.toLowerCase();
+  const cached = SUGGEST_CACHE.get(cacheKey);
+  if (cached && Date.now() - cached.ts < SUGGEST_TTL_MS) return cached.items;
+
+  const canonical = normalizeAreaInput(cleaned);
+  const isUsZip = /^\d{5}$/.test(canonical);
+  const headers = {
+    "User-Agent": settings.userAgent,
+    Accept: "application/json",
+    "Accept-Language": "en",
+  };
+  let items = [];
+
+  // 1) US 5-digit ZIP codes: instant keyless zippopotam.us lookup
+  if (isUsZip) {
+    const z = await resolveUsZip(canonical);
+    if (z) {
+      items.push({ label: z.label, value: z.label, type: "postcode", country: z.country });
+    }
+  }
+
+  // 2) Photon excels at real-time prefix typeahead ("brook" -> "Brooklyn, New York")
+  if (!isUsZip) {
+    try {
+      const url = `https://photon.komoot.io/api/?q=${encodeURIComponent(canonical)}&limit=6&lang=en`;
+      const res = await fetch(url, { headers, signal: AbortSignal.timeout(3200) });
+      if (res.ok) {
+        const data = await res.json();
+        const seen = new Set();
+        for (const f of Array.isArray(data?.features) ? data.features : []) {
+          const p = f?.properties || {};
+          const label = formatPlaceLabel([
+            p.name,
+            p.city && p.city !== p.name ? p.city : "",
+            p.state,
+            p.country,
+          ]);
+          if (!label || seen.has(label.toLowerCase())) continue;
+          seen.add(label.toLowerCase());
+          items.push({
+            label,
+            value: label,
+            type: p.osm_value || p.type || "place",
+            country: p.country || "",
+          });
+          if (items.length >= 6) break;
+        }
+      }
+    } catch {
+      // Fall back to Nominatim
+    }
+  }
+
+  // 3) Nominatim fallback when not in rate-limit cooldown
+  if (items.length === 0 && Date.now() >= nominatimCooldownUntil) {
+    try {
+      const url = isUsZip
+        ? `https://nominatim.openstreetmap.org/search?postalcode=${encodeURIComponent(canonical)}&countrycodes=us&format=json&addressdetails=1&accept-language=en&limit=5`
+        : `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(canonical)}&format=json&addressdetails=1&accept-language=en&limit=6`;
+      const res = await fetch(url, { headers, signal: AbortSignal.timeout(3000) });
+      if (res.status === 403 || res.status === 429 || res.status === 629) {
+        nominatimCooldownUntil = Date.now() + 5 * 60_000;
+      } else if (res.ok) {
+        const data = await res.json();
+        const seen = new Set();
+        for (const row of Array.isArray(data) ? data : []) {
+          const addr = row.address || {};
+          const placeType = String(row.addresstype || row.type || "").toLowerCase();
+          const name =
+            addr.borough ||
+            addr.city ||
+            addr.town ||
+            addr.village ||
+            addr.state ||
+            addr.country ||
+            row.name ||
+            canonical;
+          const label =
+            placeType === "country"
+              ? formatPlaceLabel([addr.country || row.name || name])
+              : formatPlaceLabel([
+                  isUsZip ? `${canonical} (${addr.suburb || addr.borough || addr.city || addr.town || name})` : (addr.borough || addr.city || addr.town || addr.village || row.name || name),
+                  addr.state || addr.region,
+                  addr.country,
+                ]);
+          if (!label || seen.has(label.toLowerCase())) continue;
+          seen.add(label.toLowerCase());
+          items.push({
+            label,
+            value: label,
+            type: placeType || "place",
+            country: addr.country || "",
+          });
+          if (items.length >= 6) break;
+        }
+      }
+    } catch {
+      // Ignore autocomplete errors
+    }
+  }
+
+  if (SUGGEST_CACHE.size > 150) SUGGEST_CACHE.clear();
+  SUGGEST_CACHE.set(cacheKey, { ts: Date.now(), items });
+  return items;
 }
 
 function extractOverpassError(text) {
@@ -461,20 +717,59 @@ async function resolveArea(areaName) {
   };
   const timeoutMs = 6000;
 
-  // 1) Try Nominatim first — best administrative relations (exact city, state, or country boundaries).
+  // 0) Fast US 5-digit ZIP code lookup (handles both "10001" and "10001 (New York City), New York, United States")
+  const zipMatch = canonical.match(/^(\d{5})\b/);
+  if (zipMatch) {
+    const z = await resolveUsZip(zipMatch[1]);
+    if (z) {
+      const box = makeFocusedBbox(z.lat, z.lon, 0.035);
+      if (box) {
+        return {
+          type: "bbox",
+          ...box,
+          placeType: "postcode",
+          name: z.city || z.zip,
+          city: z.city,
+          state: z.state,
+          country: z.country,
+          centerLat: z.lat,
+          centerLon: z.lon,
+          searchRadiusMiles: null,
+          searchAreaLabel: z.label,
+        };
+      }
+    }
+  }
+
+  // 1) Try Nominatim first (skipped briefly when rate-limited/629) — best administrative relations.
+  if (Date.now() >= nominatimCooldownUntil) {
   try {
-    const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(canonical)}&format=json&addressdetails=1&accept-language=en&limit=1`;
-    const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
-    if (res.ok) {
+    const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(canonical)}&format=json&addressdetails=1&accept-language=en&limit=5`;
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(3500) });
+    if (res.status === 403 || res.status === 429 || res.status === 629) {
+      nominatimCooldownUntil = Date.now() + 5 * 60_000;
+    } else if (res.ok) {
       const data = await res.json();
-      const first = Array.isArray(data) ? data[0] : null;
+      const rows = Array.isArray(data) ? data : [];
+      const rankRow = (r) => {
+        const cls = String(r?.class || "");
+        const type = String(r?.addresstype || r?.type || "").toLowerCase();
+        let score = Number(r?.importance || 0) * 10;
+        if (cls === "boundary" && type === "administrative") score += 4;
+        if (["city", "town", "borough", "suburb", "state", "country", "municipality", "postcode"].includes(type)) score += 3;
+        if (r?.osm_type === "relation") score += 2;
+        if (type === "waterway" || type === "railway" || cls === "highway") score -= 8;
+        return score;
+      };
+      const first = rows.sort((a, b) => rankRow(b) - rankRow(a))[0] || null;
       if (first) {
         const addr = first.address || {};
         const placeType = String(first.addresstype || first.type || "").toLowerCase();
         const broad = isBroadPlaceType(placeType);
+        const borough = addr.borough || (placeType === "borough" || placeType === "suburb" ? first.name : "");
         const city = broad
           ? ""
-          : addr.city || addr.town || addr.village || addr.municipality || addr.borough || first.name || canonical;
+          : borough || addr.city || addr.town || addr.village || addr.municipality || first.name || canonical;
         const state = placeType === "country" ? "" : addr.state || addr.region || (placeType === "state" ? first.name || canonical : "");
         const country = addr.country || (placeType === "country" ? first.name || canonical : "");
         const label =
@@ -482,7 +777,7 @@ async function resolveArea(areaName) {
             ? formatPlaceLabel([country || first.name || canonical])
             : broad
             ? formatPlaceLabel([state || first.name || canonical, country])
-            : formatPlaceLabel([city, state, country]);
+            : formatPlaceLabel([city, borough && addr.city && borough !== addr.city ? addr.city : "", state, country]);
         const bbox = parseBbox(first.boundingbox);
         const centerLat = Number(first.lat);
         const centerLon = Number(first.lon);
@@ -518,6 +813,7 @@ async function resolveArea(areaName) {
     }
   } catch {
     // Fall through to Photon backup
+  }
   }
 
   // 2) Try Photon geocoder backup, restricted to places so we don't pick a random building.
@@ -679,9 +975,10 @@ export class OverpassAdapter {
       return `[out:json][timeout:${timeoutSec}];(${makeClauses(filter)});out center ${query.limit};`;
     }
 
-    const name = resolved?.name || normalizeAreaInput(query.area_name);
-    const escaped = escapeOverpassRegex(name);
-    const origEscaped = escapeOverpassRegex(resolved?.original || query.area_name);
+    const rawName = resolved?.name || normalizeAreaInput(query.area_name);
+    const primaryName = rawName.split(",")[0].trim() || rawName;
+    const escaped = escapeOverpassRegex(primaryName);
+    const origEscaped = escapeOverpassRegex((resolved?.original || query.area_name).split(",")[0].trim());
     const areaMatchers =
       `area["name"~"^${escaped}$",i]["boundary"="administrative"];` +
       `area["short_name"~"^${origEscaped}$",i]["boundary"="administrative"];`;
@@ -692,116 +989,216 @@ export class OverpassAdapter {
     );
   }
 
-  async searchWithMeta(query) {
-    this.validate(query);
-    const resolved = await resolveArea(query.area_name);
-    const ql = this.buildQuery(query, resolved);
-    const body = new URLSearchParams({ data: ql }).toString();
+  async fetchOverpassOnce(url, ql, timeoutMs) {
+    let host = url;
+    try {
+      host = new URL(url).host;
+    } catch {
+      // leave as url
+    }
     const headers = {
       "User-Agent": settings.userAgent,
       Accept: "application/json",
       "Content-Type": "application/x-www-form-urlencoded",
     };
-    const timeoutMs = Math.max(20, settings.httpTimeoutSeconds + 15) * 1000;
+    const body = new URLSearchParams({ data: ql }).toString();
+    let response;
+    try {
+      response = await fetch(url, {
+        method: "POST",
+        headers,
+        body,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      throw new Error(`${host}: connection failed (${err?.name || "Error"})`);
+    }
+    if (BUSY_STATUSES.has(response.status) || response.status >= 500) {
+      throw new Error(`${host}: busy or failing (HTTP ${response.status})`);
+    }
+    if (response.status >= 400) {
+      if (response.status === 403 || response.status === 406) {
+        throw new Error(`${host}: rejected request (HTTP ${response.status})`);
+      }
+      throw new SourceError(`Overpass rejected the query (HTTP ${response.status})`);
+    }
+    const text = await response.text();
+    let payload;
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      const msg = extractOverpassError(text);
+      throw new Error(`${host}: ${msg}`);
+    }
+    if (payload?.remark && (!Array.isArray(payload.elements) || payload.elements.length === 0)) {
+      throw new Error(`${host}: ${String(payload.remark).slice(0, 140)}`);
+    }
+    return payload;
+  }
+
+  async fetchOverpassFast(ql, timeoutMs = 11000) {
+    const urls = endpoints();
     const failures = [];
-
-    for (const url of endpoints()) {
-      let host = url;
-      try {
-        host = new URL(url).host;
-      } catch {
-        // leave as url
+    // Race the top 2 mirrors in parallel so one slow/504 mirror never stalls the user.
+    const primary = urls.slice(0, 2);
+    try {
+      return await Promise.any(primary.map((url) => this.fetchOverpassOnce(url, ql, timeoutMs)));
+    } catch (aggErr) {
+      const errs = Array.isArray(aggErr?.errors) ? aggErr.errors : [aggErr];
+      for (const e of errs) {
+        if (e instanceof SourceError) throw e;
+        failures.push(e?.message || String(e));
       }
-      let response = null;
-      let retryableXml = false;
+    }
+    // Quick fallback to remaining mirrors
+    const secondary = urls.slice(2);
+    if (secondary.length > 0) {
+      try {
+        return await Promise.any(
+          secondary.map((url) => this.fetchOverpassOnce(url, ql, Math.max(8000, timeoutMs - 2000)))
+        );
+      } catch (aggErr) {
+        const errs = Array.isArray(aggErr?.errors) ? aggErr.errors : [aggErr];
+        for (const e of errs) failures.push(e?.message || String(e));
+      }
+    }
+    throw new SourceError(`All Overpass servers failed: ${failures.join("; ")}`, true);
+  }
 
-      for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
-        retryableXml = false;
+  async searchWithMeta(query, { allowHubFanout = true } = {}) {
+    this.validate(query);
+    const resolved = await resolveArea(query.area_name);
+
+    // 1) Broad countries & large states: fan out across real major cities inside that area
+    //    so results arrive in seconds with wide geographic coverage instead of stalling.
+    if (allowHubFanout) {
+      const hubs = getBroadHubsFor(resolved, query.area_name);
+      if (hubs && hubs.length > 0) {
+        const perHub = Math.max(5, Math.ceil(query.limit / hubs.length) + 2);
+        const hubResults = await Promise.allSettled(
+          hubs.map((hub) =>
+            this.searchWithMeta(
+              { category: query.category, area_name: hub, limit: perHub },
+              { allowHubFanout: false }
+            )
+          )
+        );
+        const buckets = hubResults
+          .filter((item) => item.status === "fulfilled" && Array.isArray(item.value?.records) && item.value.records.length > 0)
+          .map((item) => item.value.records);
+        const deduped = [];
+        const seenIds = new Set();
+        let idx = 0;
+        let added = true;
+        while (added && deduped.length < query.limit) {
+          added = false;
+          for (const bucket of buckets) {
+            if (idx >= bucket.length) continue;
+            added = true;
+            const rec = bucket[idx];
+            if (seenIds.has(rec.source_id)) continue;
+            seenIds.add(rec.source_id);
+            deduped.push({ ...rec, distance_miles: null });
+            if (deduped.length >= query.limit) break;
+          }
+          idx += 1;
+        }
+        if (deduped.length > 0) {
+          return {
+            records: deduped,
+            meta: {
+              resolved_area_name: resolved?.searchAreaLabel || resolved?.name || query.area_name,
+              search_radius_miles: null,
+              search_area_label: resolved?.searchAreaLabel || resolved?.name || query.area_name,
+              search_distance_origin: null,
+              search_center_lat: resolved?.centerLat ?? null,
+              search_center_lon: resolved?.centerLon ?? null,
+            },
+          };
+        }
+      }
+    }
+
+    // 2) For any remaining huge bbox/country/state not in BROAD_AREA_HUBS, query a fast
+    //    focused bbox around the resolved center rather than scanning an entire country.
+    const isHuge = isBroadPlaceType(resolved?.placeType) || isHugeBbox(resolved?.bbox);
+    const hasCenter =
+      Number.isFinite(resolved?.centerLat) && Number.isFinite(resolved?.centerLon);
+
+    let effectiveResolved = resolved;
+    if (isHuge && hasCenter) {
+      const box = makeFocusedBbox(resolved.centerLat, resolved.centerLon, 0.16);
+      if (box) {
+        effectiveResolved = { ...resolved, type: "bbox", ...box };
+      }
+    }
+
+    let payload = null;
+    let lastError = null;
+    const ql = this.buildQuery(query, effectiveResolved);
+    try {
+      payload = await this.fetchOverpassFast(ql, isHuge ? 10000 : 12000);
+    } catch (err) {
+      lastError = err;
+    }
+
+    let records = payload ? parseElements(payload, query.category, resolved) : [];
+
+    // 3) Smart fast fallback: if a relation/name query failed or returned nothing, retry a
+    //    focused bbox around the geocoded center (widening gently if needed).
+    if (records.length === 0 && hasCenter) {
+      const radii = isHuge ? [0.35, 0.7] : [0.09, 0.22];
+      for (const halfDeg of radii) {
+        const box = makeFocusedBbox(resolved.centerLat, resolved.centerLon, halfDeg);
+        if (!box) continue;
         try {
-          response = await fetch(url, {
-            method: "POST",
-            headers,
-            body,
-            signal: AbortSignal.timeout(timeoutMs),
-          });
+          const fallbackQl = this.buildQuery(query, { ...resolved, type: "bbox", ...box });
+          const fbPayload = await this.fetchOverpassFast(fallbackQl, 10000);
+          records = parseElements(fbPayload, query.category, resolved);
+          if (records.length > 0) {
+            lastError = null;
+            break;
+          }
         } catch (err) {
-          failures.push(`${host}: connection failed (${err?.name || "Error"})`);
-          response = null;
-          break;
+          lastError = err;
         }
-        if (BUSY_STATUSES.has(response.status) && attempt < RETRY_DELAYS_MS.length) {
-          await sleep(RETRY_DELAYS_MS[attempt]);
-          continue;
-        }
-        break;
       }
+    }
 
-      if (!response) continue;
-      if (BUSY_STATUSES.has(response.status) || response.status >= 500) {
-        failures.push(`${host}: busy or failing (HTTP ${response.status})`);
-        continue;
-      }
-      if (response.status >= 400) {
-        if (response.status === 403 || response.status === 406) {
-          failures.push(`${host}: rejected request (HTTP ${response.status})`);
-          continue;
-        }
-        throw new SourceError(`Overpass rejected the query (HTTP ${response.status})`);
-      }
+    if (records.length === 0 && lastError) {
+      throw lastError;
+    }
 
-      const text = await response.text();
-      let payload;
-      try {
-        payload = JSON.parse(text);
-      } catch {
-        const msg = extractOverpassError(text);
-        if (msg.includes("osm3s_osm_base") || msg.toLowerCase().includes("timed out")) {
-          retryableXml = true;
-        }
-        failures.push(`${host}: ${msg}${retryableXml ? " (server error)" : ""}`);
-        continue;
-      }
-
-      if (payload?.remark && (!Array.isArray(payload.elements) || payload.elements.length === 0)) {
-        failures.push(`${host}: ${String(payload.remark).slice(0, 140)}`);
-        continue;
-      }
-
-      const records = parseElements(payload, query.category, resolved);
-      // Compute center if area_name fallback didn't have one
-      const isBroad = isBroadPlaceType(resolved?.placeType);
-      let centerLat = resolved?.centerLat ?? null;
-      let centerLon = resolved?.centerLon ?? null;
-      if (!Number.isFinite(centerLat) || !Number.isFinite(centerLon)) {
-        const coords = records.filter((r) => Number.isFinite(r.latitude) && Number.isFinite(r.longitude));
-        if (coords.length > 0) {
-          centerLat = coords.reduce((sum, r) => sum + r.latitude, 0) / coords.length;
-          centerLon = coords.reduce((sum, r) => sum + r.longitude, 0) / coords.length;
-          if (!isBroad) {
-            for (const rec of records) {
-              rec.distance_miles = roundMiles(haversineM(centerLat, centerLon, rec.latitude, rec.longitude));
-            }
+    const isBroad = isBroadPlaceType(resolved?.placeType);
+    let centerLat = resolved?.centerLat ?? null;
+    let centerLon = resolved?.centerLon ?? null;
+    if (!Number.isFinite(centerLat) || !Number.isFinite(centerLon)) {
+      const coords = records.filter((r) => Number.isFinite(r.latitude) && Number.isFinite(r.longitude));
+      if (coords.length > 0) {
+        centerLat = coords.reduce((sum, r) => sum + r.latitude, 0) / coords.length;
+        centerLon = coords.reduce((sum, r) => sum + r.longitude, 0) / coords.length;
+        if (!isBroad) {
+          for (const rec of records) {
+            rec.distance_miles = roundMiles(haversineM(centerLat, centerLon, rec.latitude, rec.longitude));
           }
         }
       }
-      const distanceOrigin = !isBroad && (resolved?.city || resolved?.name)
-        ? `${resolved.city || resolved.name} center`
-        : null;
-
-      return {
-        records,
-        meta: {
-          resolved_area_name: resolved?.searchAreaLabel || resolved?.name || query.area_name,
-          search_radius_miles: null,
-          search_area_label: resolved?.searchAreaLabel || resolved?.name || query.area_name,
-          search_distance_origin: distanceOrigin,
-          search_center_lat: centerLat,
-          search_center_lon: centerLon,
-        },
-      };
     }
+    const distanceOrigin = !isBroad && (resolved?.city || resolved?.name)
+      ? `${resolved.city || resolved.name} center`
+      : null;
 
-    throw new SourceError(`All Overpass servers failed: ${failures.join("; ")}`, true);
+    return {
+      records: records.slice(0, query.limit),
+      meta: {
+        resolved_area_name: resolved?.searchAreaLabel || resolved?.name || query.area_name,
+        search_radius_miles: null,
+        search_area_label: resolved?.searchAreaLabel || resolved?.name || query.area_name,
+        search_distance_origin: distanceOrigin,
+        search_center_lat: centerLat,
+        search_center_lon: centerLon,
+      },
+    };
   }
 
   async search(query) {

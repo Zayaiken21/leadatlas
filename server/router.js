@@ -22,6 +22,7 @@ import {
   verifyBusinessWebsite,
 } from "./services.js";
 import { REGISTRY } from "./sources/base.js";
+import { suggestAreas } from "./sources/overpass.js";
 
 const router = express.Router();
 
@@ -51,6 +52,17 @@ router.get("/discovery/hubs", (_req, res) => {
     hubs: GLOBAL_HUBS,
     default_sweep: DEFAULT_SWEEP_HUBS,
   });
+});
+
+router.get("/discovery/suggest", async (req, res) => {
+  const q = String(req.query.q || "").trim().slice(0, 80);
+  if (q.length < 2) return res.json({ suggestions: [] });
+  try {
+    const suggestions = await suggestAreas(q);
+    res.json({ suggestions });
+  } catch {
+    res.json({ suggestions: [] });
+  }
 });
 
 router.post("/discovery/global", async (req, res) => {

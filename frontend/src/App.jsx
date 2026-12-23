@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 const loadGlobeMap = () => import("./GlobeMapView.jsx");
 const GlobeMapView = lazy(loadGlobeMap);
@@ -106,6 +106,9 @@ export default function App() {
   const [verifyingBatch, setVerifyingBatch] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const [suggestions, setSuggestions] = useState([]);
+  const [showSuggestions, setShowSuggestions] = useState(false);
+  const areaWrapRef = useRef(null);
 
   const refresh = useCallback(async (overrideJob = null, overrideScope = null) => {
     setError("");
@@ -153,22 +156,68 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, []);
 
+  // Close location suggestions on outside click
+  useEffect(() => {
+    function handleOutside(e) {
+      if (areaWrapRef.current && !areaWrapRef.current.contains(e.target)) {
+        setShowSuggestions(false);
+      }
+    }
+    document.addEventListener("mousedown", handleOutside);
+    return () => document.removeEventListener("mousedown", handleOutside);
+  }, []);
+
+  // Debounced live location autocomplete (keyless Nominatim/Photon proxy)
+  useEffect(() => {
+    const q = form.area_name.trim();
+    if (q.length < 2 || !showSuggestions) {
+      if (q.length < 2) setSuggestions([]);
+      return undefined;
+    }
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await api(
+          apiBase,
+          `/api/discovery/suggest?q=${encodeURIComponent(q)}`,
+          { signal: ctrl.signal }
+        );
+        setSuggestions(Array.isArray(res?.suggestions) ? res.suggestions : []);
+      } catch {
+        // Ignore aborted or offline suggestion requests
+      }
+    }, 220);
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [apiBase, form.area_name, showSuggestions]);
+
   async function runAreaJob(areaName) {
     const targetArea = String(areaName || form.area_name || "").trim();
     if (targetArea.length < 2) return;
+    setShowSuggestions(false);
     setError("");
     setRunningJob(true);
     setMessage(`Searching ${targetArea}…`);
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 35000);
     try {
       const clampedLimit = Math.max(1, Math.min(1000, Math.round(Number(form.limit) || 50)));
       const job = await api(apiBase, "/api/discovery/jobs", {
         method: "POST",
+        signal: ctrl.signal,
         body: JSON.stringify({
           category: form.category || "all",
           area_name: targetArea,
           limit: clampedLimit,
         }),
       });
+      if (job.status === "failed") {
+        setMessage("");
+        setError(job.error_message || `No businesses could be loaded for "${targetArea}". Try a nearby city.`);
+        return;
+      }
       setLastJob(job);
       setRunScope("current");
       setActiveCategory("all");
@@ -183,8 +232,13 @@ export default function App() {
       await refresh(job, "current");
     } catch (err) {
       setMessage("");
-      setError(err.message);
+      setError(
+        err?.name === "AbortError"
+          ? `Search for "${targetArea}" took too long. Please try again or pick a specific city.`
+          : err.message
+      );
     } finally {
+      window.clearTimeout(timer);
       setRunningJob(false);
     }
   }
@@ -200,17 +254,26 @@ export default function App() {
   }
 
   async function runGlobalSweep() {
+    setShowSuggestions(false);
     setError("");
     setRunningJob(true);
     setMessage("Running global sweep across 8 cities and 6 continents…");
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 45000);
     try {
       const job = await api(apiBase, "/api/discovery/global", {
         method: "POST",
+        signal: ctrl.signal,
         body: JSON.stringify({
           category: form.category || "all",
           per_area_limit: 20,
         }),
       });
+      if (job.status === "failed") {
+        setMessage("");
+        setError(job.error_message || "Global sweep could not reach any hubs. Please try again.");
+        return;
+      }
       setLastJob(job);
       setRunScope("current");
       setActiveCategory("all");
@@ -225,8 +288,13 @@ export default function App() {
       await refresh(job, "current");
     } catch (err) {
       setMessage("");
-      setError(err.message);
+      setError(
+        err?.name === "AbortError"
+          ? "Global sweep took too long. Please try again in a moment."
+          : err.message
+      );
     } finally {
+      window.clearTimeout(timer);
       setRunningJob(false);
     }
   }
@@ -478,15 +546,47 @@ export default function App() {
                   </option>
                 ))}
               </select>
-              <input
-                type="text"
-                aria-label="City, state, or country"
-                placeholder="City, state, or country (e.g. Tokyo, Germany, Lagos)"
-                value={form.area_name}
-                onChange={(e) => setForm({ ...form, area_name: e.target.value })}
-                required
-                minLength={2}
-              />
+              <div className="area-autocomplete" ref={areaWrapRef}>
+                <input
+                  type="text"
+                  aria-label="City, state, or country"
+                  aria-autocomplete="list"
+                  aria-expanded={showSuggestions && suggestions.length > 0}
+                  autoComplete="off"
+                  placeholder="City, state, or country (e.g. Miami, Texas, Tokyo)"
+                  value={form.area_name}
+                  onFocus={() => setShowSuggestions(true)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") setShowSuggestions(false);
+                  }}
+                  onChange={(e) => {
+                    setForm({ ...form, area_name: e.target.value });
+                    setShowSuggestions(true);
+                  }}
+                  required
+                  minLength={2}
+                />
+                {showSuggestions && suggestions.length > 0 && (
+                  <ul className="area-suggestions" role="listbox" aria-label="Matching locations">
+                    {suggestions.map((s) => (
+                      <li key={s.label} role="option" aria-selected={false}>
+                        <button
+                          type="button"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            setForm((prev) => ({ ...prev, area_name: s.label }));
+                            setShowSuggestions(false);
+                            runAreaJob(s.label);
+                          }}
+                        >
+                          <span className="area-sug-name">{s.label}</span>
+                          {s.type && <span className="area-sug-type">{formatStatus(s.type)}</span>}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
               <label className="limit-field" title="Maximum number of businesses to fetch per run (1–1000)">
                 <span>Max results</span>
                 <input
